@@ -117,9 +117,42 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       "michel.lima20000@gmail.com",
       "admin@minhaassistencia.com"
     ]);
+    const LTEC_SHARED_STORE_EMAILS = new Set([
+      "concertos.ltec@gmail.com",
+      "conserto.itec@gmail.com",
+      "likaos.tomas@gmail.com"
+    ]);
 
     function isSuperAdminEmail(email?: string | null): boolean {
       return SUPER_ADMIN_EMAILS.has(String(email || "").trim().toLowerCase());
+    }
+
+    function isProtectedSuperAdminUser(u: any): boolean {
+      const targetEmail = String(u?.email || "").trim().toLowerCase();
+      return (
+        isSuperAdminEmail(targetEmail) ||
+        targetEmail === "admin@minhaassistencia.com" ||
+        u?.id === "u-1" ||
+        u?.id === "u-admin-master"
+      );
+    }
+
+    function getCurrentSessionUserClient(): any {
+      const memUser = getAuthUser();
+      if (memUser) return memUser;
+      try {
+        const raw = typeof localStorage !== "undefined" ? localStorage.getItem("user_session") : null;
+        if (raw) return JSON.parse(raw);
+      } catch (_) {}
+      const fbUser = auth.currentUser;
+      if (fbUser) {
+        return {
+          id: fbUser.uid,
+          email: fbUser.email,
+          name: fbUser.displayName
+        };
+      }
+      return null;
     }
 
     function resolveEffectiveCompanyId(docData: any): string {
@@ -134,7 +167,13 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       const emailLower = String(userData.email || "").trim().toLowerCase();
       const explicitCompanyId = typeof userData.companyId === "string" ? userData.companyId.trim() : "";
       if (explicitCompanyId) return explicitCompanyId;
-      if (isSuperAdminEmail(emailLower) || LEGACY_MASTER_EMAILS.has(emailLower) || userData.id === "u-1" || userData.id === "u-admin-master") {
+      if (
+        isSuperAdminEmail(emailLower) ||
+        LEGACY_MASTER_EMAILS.has(emailLower) ||
+        LTEC_SHARED_STORE_EMAILS.has(emailLower) ||
+        userData.id === "u-1" ||
+        userData.id === "u-admin-master"
+      ) {
         return DEFAULT_COMPANY_ID;
       }
       if (userData.role === "admin" && userData.id) {
@@ -2215,19 +2254,222 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       });
     }
 
+    // Store Users & Employees Management (scoped strictly to store; hides Super Admin from regular stores)
+    if (path === "/api/users" && method === "GET") {
+      const sessionUser = getCurrentSessionUserClient();
+      const requesterEmail = String(sessionUser?.email || auth.currentUser?.email || "").trim().toLowerCase();
+      const currentAdminId = String(sessionUser?.id || auth.currentUser?.uid || "");
+      const companyId = resolveUserCompanyId(sessionUser || { email: requesterEmail, id: currentAdminId });
+      const requesterIsSuperAdmin = isSuperAdminEmail(requesterEmail);
+      const requesterIsLtec = LTEC_SHARED_STORE_EMAILS.has(requesterEmail);
+
+      const allUsers = getDocsData(await getDocs(collection(db, "users")));
+      const filtered = allUsers.filter(u => {
+        const targetEmail = String(u.email || "").trim().toLowerCase();
+        const targetCompanyId = resolveUserCompanyId(u);
+
+        if (requesterIsSuperAdmin) {
+          if (targetCompanyId !== companyId) return false;
+          return u.id === currentAdminId || isSuperAdminEmail(targetEmail) || (u.role !== "admin" && !LTEC_SHARED_STORE_EMAILS.has(targetEmail));
+        }
+
+        // Regular store admins (e.g. concertos.ltec / likaos.tomas) NEVER see Super Admin accounts
+        if (isProtectedSuperAdminUser(u)) {
+          return false;
+        }
+
+        const belongsToLtecShared = requesterIsLtec && LTEC_SHARED_STORE_EMAILS.has(targetEmail);
+        if (targetCompanyId !== companyId && !belongsToLtecShared) {
+          return false;
+        }
+
+        return true;
+      });
+
+      const dedupMap = new Map<string, any>();
+      filtered.forEach(u => {
+        const key = String(u.email || u.id).trim().toLowerCase();
+        const prev = dedupMap.get(key);
+        if (!prev || u.id === currentAdminId) {
+          dedupMap.set(key, u);
+        }
+      });
+
+      const result = Array.from(dedupMap.values()).map(u => sanitizeUser(u));
+      result.sort((a, b) => {
+        if (a.id === currentAdminId && b.id !== currentAdminId) return -1;
+        if (b.id === currentAdminId && a.id !== currentAdminId) return 1;
+        if (a.role === "admin" && b.role !== "admin") return -1;
+        if (b.role === "admin" && a.role !== "admin") return 1;
+        return String(a.name || "").localeCompare(String(b.name || ""));
+      });
+
+      return new Response(JSON.stringify(result), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
+    if (path === "/api/users" && method === "POST") {
+      const sessionUser = getCurrentSessionUserClient();
+      const requesterEmail = String(sessionUser?.email || auth.currentUser?.email || "").trim().toLowerCase();
+      const currentAdminId = String(sessionUser?.id || auth.currentUser?.uid || "");
+      const companyId = resolveUserCompanyId(sessionUser || { email: requesterEmail, id: currentAdminId });
+
+      const cleanName = String(body?.name || "").trim();
+      const emailLower = String(body?.email || "").trim().toLowerCase();
+      const rawPassword = String(body?.password || "");
+
+      if (!cleanName || !emailLower || !emailLower.includes("@")) {
+        return new Response(JSON.stringify({ error: "Nome e e-mail válido são obrigatórios." }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (rawPassword.length < 4) {
+        return new Response(JSON.stringify({ error: "A senha do funcionário deve ter pelo menos 4 caracteres." }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const existing = await findUserByEmailClient(emailLower);
+      if (existing || LEGACY_MASTER_EMAILS.has(emailLower) || LTEC_SHARED_STORE_EMAILS.has(emailLower)) {
+        return new Response(JSON.stringify({ error: "Já existe uma conta cadastrada com este e-mail." }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const id = "u-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
+      const newUser: any = {
+        id,
+        companyId,
+        createdBy: currentAdminId || "admin",
+        name: cleanName,
+        email: emailLower,
+        password: rawPassword,
+        role: "employee",
+        status: "ativo",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      await safeSetDoc(doc(db, "users", id), newUser);
+      return new Response(JSON.stringify(sanitizeUser(newUser)), {
+        status: 201,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
+    if (path.startsWith("/api/users/") && method === "PUT") {
+      const id = path.replace("/api/users/", "");
+      const userRef = doc(db, "users", id);
+      const userSnap = await getDoc(userRef);
+      if (!userSnap.exists()) {
+        return new Response(JSON.stringify({ error: "Usuário não encontrado." }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      const existing: any = getDocData(userSnap);
+      const sessionUser = getCurrentSessionUserClient();
+      const requesterEmail = String(sessionUser?.email || auth.currentUser?.email || "").trim().toLowerCase();
+      const currentAdminId = String(sessionUser?.id || auth.currentUser?.uid || "");
+      const requesterCompanyId = resolveUserCompanyId(sessionUser || { email: requesterEmail, id: currentAdminId });
+      const targetCompanyId = resolveUserCompanyId(existing);
+      const existingEmailLower = String(existing.email || "").trim().toLowerCase();
+
+      const sharedLtecAccess =
+        LTEC_SHARED_STORE_EMAILS.has(requesterEmail) &&
+        LTEC_SHARED_STORE_EMAILS.has(existingEmailLower);
+
+      if (!isSuperAdminEmail(requesterEmail) && targetCompanyId !== requesterCompanyId && !sharedLtecAccess) {
+        return new Response(JSON.stringify({ error: "Acesso negado." }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      if (existing.id !== currentAdminId && isProtectedSuperAdminUser(existing) && !isSuperAdminEmail(requesterEmail)) {
+        return new Response(JSON.stringify({ error: "Não é permitido alterar a conta do Administrador Supremo." }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const nextEmail = body?.email ? String(body.email).trim().toLowerCase() : existing.email;
+      if (nextEmail !== existingEmailLower) {
+        const collision = await findUserByEmailClient(nextEmail);
+        if (collision && collision.id !== id) {
+          return new Response(JSON.stringify({ error: "Este e-mail já está em uso por outra conta." }), {
+            status: 409,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+      }
+
+      const updated: any = {
+        ...existing,
+        companyId: targetCompanyId,
+        name: body?.name ? String(body.name).trim() : existing.name,
+        email: nextEmail,
+        role: existing.id === currentAdminId || existing.role === "admin"
+          ? "admin"
+          : (body?.role === "employee" ? "employee" : existing.role),
+        updatedAt: new Date().toISOString()
+      };
+
+      if (body?.password && String(body.password).length > 0) {
+        if (String(body.password).length < 4) {
+          return new Response(JSON.stringify({ error: "A nova senha deve ter pelo menos 4 caracteres." }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        updated.password = String(body.password);
+      }
+
+      await safeSetDoc(userRef, updated, { merge: true });
+      return new Response(JSON.stringify(sanitizeUser({ ...updated, id })), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
     if (path.startsWith("/api/users/") && method === "DELETE") {
       const id = path.replace("/api/users/", "");
-      if (id === "u-1") {
+      const sessionUser = getCurrentSessionUserClient();
+      const currentAdminId = String(sessionUser?.id || auth.currentUser?.uid || "");
+      if (id === "u-1" || id === "u-admin-master") {
         return new Response(JSON.stringify({ error: "O Administrador padrão não pode ser excluído!" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (id === currentAdminId) {
+        return new Response(JSON.stringify({ error: "Você não pode excluir sua própria conta enquanto estiver conectado." }), {
           status: 400,
           headers: { "Content-Type": "application/json" }
         });
       }
       const userRef = doc(db, "users", id);
       const userSnap = await getDoc(userRef);
-      if (userSnap.exists() && userSnap.data()?.email?.toLowerCase() === "michel.lima20000@gmail.com") {
+      if (!userSnap.exists()) {
+        return new Response(JSON.stringify({ error: "Usuário não encontrado." }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      const existing: any = getDocData(userSnap);
+      if (isProtectedSuperAdminUser(existing)) {
         return new Response(JSON.stringify({ error: "A conta do Administrador principal não pode ser excluída!" }), {
-          status: 400,
+          status: 403,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (existing.role === "admin") {
+        return new Response(JSON.stringify({ error: "Não é permitido excluir contas de administrador!" }), {
+          status: 403,
           headers: { "Content-Type": "application/json" }
         });
       }

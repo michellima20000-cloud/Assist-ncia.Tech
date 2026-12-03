@@ -2190,26 +2190,74 @@ async function startServer() {
   });
 
   // Funcionários & Administradores da Loja (scoped strictly to current store; hides Super Admin from store admins)
+  const LTEC_SHARED_STORE_EMAILS = new Set([
+    "concertos.ltec@gmail.com",
+    "conserto.itec@gmail.com",
+    "likaos.tomas@gmail.com"
+  ]);
+
+  function isProtectedSuperAdminUser(u: any): boolean {
+    const targetEmail = String(u?.email || "").trim().toLowerCase();
+    return (
+      isSuperAdminEmail(targetEmail) ||
+      targetEmail === "admin@minhaassistencia.com" ||
+      u?.id === "u-1" ||
+      u?.id === "u-admin-master"
+    );
+  }
+
   app.get("/api/users", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const companyId = req.authUser!.companyId;
       const currentAdminId = req.authUser!.id;
-      const requesterIsSuperAdmin = isSuperAdminEmail(req.authUser!.email);
+      const requesterEmail = String(req.authUser!.email || "").trim().toLowerCase();
+      const requesterIsSuperAdmin = isSuperAdminEmail(requesterEmail);
+      const requesterIsLtec = LTEC_SHARED_STORE_EMAILS.has(requesterEmail);
       const allUsers = await getCollection<User>("users");
-      const list = allUsers.filter(u => {
-        if (resolveUserCompanyId(u) !== companyId) return false;
+
+      const filtered = allUsers.filter(u => {
         const targetEmail = String(u.email || "").trim().toLowerCase();
+        const targetCompanyId = resolveUserCompanyId(u);
+
         if (requesterIsSuperAdmin) {
-          // Super Admin manages other store/co-admin accounts in ADMIN SUPREMO
-          return u.id === currentAdminId || u.role !== "admin";
+          if (targetCompanyId !== companyId) return false;
+          // Super Admin sees their own account + store employees (other stores managed in ADMIN SUPREMO)
+          return u.id === currentAdminId || isSuperAdminEmail(targetEmail) || (u.role !== "admin" && !LTEC_SHARED_STORE_EMAILS.has(targetEmail));
         }
-        // Regular store admins see co-admins & employees of their own store, NEVER Super Admin / legacy master
-        if (isSuperAdminEmail(targetEmail) || LEGACY_MASTER_EMAILS.has(targetEmail) || u.id === "u-1") {
-          return u.id === currentAdminId;
+
+        // Regular store admins NEVER see Super Admin accounts
+        if (isProtectedSuperAdminUser(u)) {
+          return false;
         }
+
+        const belongsToLtecShared = requesterIsLtec && LTEC_SHARED_STORE_EMAILS.has(targetEmail);
+        if (targetCompanyId !== companyId && !belongsToLtecShared) {
+          return false;
+        }
+
         return true;
       });
-      res.json(list.map(u => sanitizeUser(u)));
+
+      // Deduplicate by email (prioritize current logged-in user record)
+      const dedupMap = new Map<string, User>();
+      filtered.forEach(u => {
+        const key = String(u.email || u.id).trim().toLowerCase();
+        const prev = dedupMap.get(key);
+        if (!prev || u.id === currentAdminId) {
+          dedupMap.set(key, u);
+        }
+      });
+
+      const result = Array.from(dedupMap.values()).map(u => sanitizeUser(u));
+      result.sort((a, b) => {
+        if (a.id === currentAdminId && b.id !== currentAdminId) return -1;
+        if (b.id === currentAdminId && a.id !== currentAdminId) return 1;
+        if (a.role === "admin" && b.role !== "admin") return -1;
+        if (b.role === "admin" && a.role !== "admin") return 1;
+        return String(a.name || "").localeCompare(String(b.name || ""));
+      });
+
+      res.json(result);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -2258,14 +2306,16 @@ async function startServer() {
       const existing = await getDocument<any>("users", id);
       if (!existing) return res.status(404).json({ error: "Usuário não encontrado." });
       const targetCompanyId = resolveUserCompanyId(existing);
-      if (targetCompanyId !== req.authUser!.companyId) {
+      const existingEmailLower = String(existing.email || "").trim().toLowerCase();
+      const requesterEmailLower = String(req.authUser!.email || "").trim().toLowerCase();
+      const sharedLtecAccess =
+        LTEC_SHARED_STORE_EMAILS.has(requesterEmailLower) &&
+        LTEC_SHARED_STORE_EMAILS.has(existingEmailLower);
+
+      if (targetCompanyId !== req.authUser!.companyId && !sharedLtecAccess) {
         return res.status(403).json({ error: "Acesso negado." });
       }
-      const existingEmailLower = String(existing.email || "").trim().toLowerCase();
-      if (
-        existing.id !== req.authUser!.id &&
-        (isSuperAdminEmail(existingEmailLower) || LEGACY_MASTER_EMAILS.has(existingEmailLower) || existing.id === "u-1")
-      ) {
+      if (existing.id !== req.authUser!.id && isProtectedSuperAdminUser(existing)) {
         return res.status(403).json({ error: "Não é permitido alterar a conta do Administrador Supremo." });
       }
 
