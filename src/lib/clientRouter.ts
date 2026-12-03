@@ -669,6 +669,152 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
 
+    if (path.match(/^\/api\/super-admin\/accounts\/[^/]+\/payments$/) && method === "PUT") {
+      const parts = path.split("/");
+      const userId = parts[4];
+      const userSnap = await getDoc(doc(db, "users", userId));
+      if (!userSnap.exists()) {
+        return new Response(JSON.stringify({ error: "Conta não encontrada." }), { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      const existingUser: any = { id: userSnap.id, ...(userSnap.data() as any) };
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower)) {
+        return new Response(JSON.stringify({ error: "A conta do Administrador Supremo não possui pagamentos." }), { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+
+      const companyId = resolveUserCompanyId(existingUser);
+      const isSharedPrincipal = companyId === DEFAULT_COMPANY_ID;
+      const compSnap = !isSharedPrincipal ? await getDoc(doc(db, "companies", companyId)) : null;
+      const existingCompany = compSnap?.exists() ? compSnap.data() : null;
+
+      const {
+        totalPaid,
+        lastPaymentAmount,
+        lastPaymentDate,
+        paymentNotes,
+        paymentHistory
+      } = body || {};
+
+      const nowIso = new Date().toISOString();
+
+      let nextHistory: any[] = Array.isArray(existingUser.paymentHistory)
+        ? [...existingUser.paymentHistory]
+        : Array.isArray(existingCompany?.paymentHistory)
+          ? [...existingCompany.paymentHistory]
+          : [];
+
+      if (Array.isArray(paymentHistory)) {
+        nextHistory = paymentHistory
+          .map((item: any) => {
+            const parsedItemAmount = parseCurrencyInput(item?.amount);
+            const amt = parsedItemAmount !== null ? Math.max(0, Math.round(parsedItemAmount * 100) / 100) : 0;
+            const dStr = extractCalendarDateStr(item?.dateStr || item?.date) || getTodayBrazilDateStr();
+            return {
+              date: dateStrToNoonUtcIso(dStr),
+              dateStr: dStr,
+              amount: amt,
+              days: item?.days ?? null,
+              expiresDate: item?.expiresDate ?? null,
+              notes: String(item?.notes || "").trim(),
+              recordedBy: item?.recordedBy || "SuperAdmin"
+            };
+          })
+          .slice(0, 50);
+      }
+
+      let nextTotalPaid: number = Number(existingUser.totalPaid ?? existingCompany?.totalPaid ?? 0) || 0;
+      if (totalPaid !== undefined) {
+        if (totalPaid === "" || totalPaid === null) {
+          nextTotalPaid = 0;
+        } else {
+          const parsedTotal = parseCurrencyInput(totalPaid);
+          if (parsedTotal === null || parsedTotal < 0) {
+            return new Response(JSON.stringify({ error: "Informe um valor total recebido válido." }), { status: 400, headers: { "Content-Type": "application/json" } });
+          }
+          nextTotalPaid = Math.round(parsedTotal * 100) / 100;
+        }
+      }
+
+      let nextLastAmount: number | null =
+        existingUser.lastPaymentAmount ?? existingCompany?.lastPaymentAmount ?? null;
+      if (lastPaymentAmount !== undefined) {
+        if (lastPaymentAmount === "" || lastPaymentAmount === null) {
+          nextLastAmount = null;
+        } else {
+          const parsedLast = parseCurrencyInput(lastPaymentAmount);
+          if (parsedLast === null || parsedLast < 0) {
+            return new Response(JSON.stringify({ error: "Informe um valor do último PIX válido." }), { status: 400, headers: { "Content-Type": "application/json" } });
+          }
+          nextLastAmount = Math.round(parsedLast * 100) / 100;
+        }
+      }
+
+      let nextLastPayDateStr: string | null =
+        existingUser.lastPaymentDateStr ||
+        existingCompany?.lastPaymentDateStr ||
+        extractCalendarDateStr(existingUser.lastPaymentDate || existingCompany?.lastPaymentDate);
+      let nextLastPayDateIso: string | null =
+        existingUser.lastPaymentDate || existingCompany?.lastPaymentDate || null;
+
+      if (lastPaymentDate !== undefined) {
+        const extracted = extractCalendarDateStr(lastPaymentDate);
+        if (!extracted) {
+          nextLastPayDateStr = null;
+          nextLastPayDateIso = null;
+        } else {
+          nextLastPayDateStr = extracted;
+          nextLastPayDateIso = dateStrToNoonUtcIso(extracted);
+        }
+      }
+
+      const nextNotes =
+        paymentNotes !== undefined
+          ? String(paymentNotes).trim()
+          : (existingUser.paymentNotes || existingCompany?.paymentNotes || "");
+
+      const userUpdates = {
+        ...existingUser,
+        companyId,
+        totalPaid: nextTotalPaid,
+        lastPaymentAmount: nextLastAmount,
+        lastPaymentDate: nextLastPayDateIso,
+        lastPaymentDateStr: nextLastPayDateStr,
+        paymentNotes: nextNotes,
+        paymentHistory: nextHistory,
+        updatedAt: nowIso
+      };
+      await safeSetDoc(doc(db, "users", userId), userUpdates);
+
+      if (!isSharedPrincipal) {
+        const companyUpdates = {
+          ...(existingCompany || {}),
+          id: companyId,
+          name: existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`,
+          ownerId: userId,
+          ownerEmail: emailLower,
+          totalPaid: nextTotalPaid,
+          lastPaymentAmount: nextLastAmount,
+          lastPaymentDate: nextLastPayDateIso,
+          lastPaymentDateStr: nextLastPayDateStr,
+          paymentNotes: nextNotes,
+          paymentHistory: nextHistory,
+          createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+        await safeSetDoc(doc(db, "companies", companyId), companyUpdates);
+      }
+
+      return new Response(JSON.stringify({
+        success: true,
+        totalPaid: nextTotalPaid,
+        lastPaymentAmount: nextLastAmount,
+        lastPaymentDateStr: nextLastPayDateStr,
+        paymentNotes: nextNotes,
+        paymentHistory: nextHistory,
+        message: "Valores de pagamento atualizados com sucesso!"
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+
     if (path.match(/^\/api\/super-admin\/accounts\/[^/]+\/status$/) && method === "POST") {
       const parts = path.split("/");
       const userId = parts[4];

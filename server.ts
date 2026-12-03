@@ -3831,6 +3831,154 @@ async function startServer() {
     }
   });
 
+  app.put("/api/super-admin/accounts/:userId/payments", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.params.userId;
+      const existingUser = await getDocument<any>("users", userId);
+      if (!existingUser) {
+        return res.status(404).json({ error: "Conta não encontrada." });
+      }
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower)) {
+        return res.status(400).json({ error: "A conta do Administrador Supremo não possui pagamentos." });
+      }
+
+      const companyId = resolveUserCompanyId(existingUser);
+      const isSharedPrincipal = companyId === DEFAULT_COMPANY_ID;
+      const existingCompany = !isSharedPrincipal ? await getDocument<any>("companies", companyId) : null;
+
+      const {
+        totalPaid,
+        lastPaymentAmount,
+        lastPaymentDate,
+        paymentNotes,
+        paymentHistory
+      } = req.body || {};
+
+      const nowIso = new Date().toISOString();
+
+      let nextHistory: any[] = Array.isArray(existingUser.paymentHistory)
+        ? [...existingUser.paymentHistory]
+        : Array.isArray(existingCompany?.paymentHistory)
+          ? [...existingCompany.paymentHistory]
+          : [];
+
+      if (Array.isArray(paymentHistory)) {
+        nextHistory = paymentHistory
+          .map((item: any) => {
+            const parsedItemAmount = parseCurrencyInput(item?.amount);
+            const amt = parsedItemAmount !== null ? Math.max(0, Math.round(parsedItemAmount * 100) / 100) : 0;
+            const dStr = extractCalendarDateStr(item?.dateStr || item?.date) || getTodayBrazilDateStr();
+            return {
+              date: dateStrToNoonUtcIso(dStr),
+              dateStr: dStr,
+              amount: amt,
+              days: item?.days ?? null,
+              expiresDate: item?.expiresDate ?? null,
+              notes: String(item?.notes || "").trim(),
+              recordedBy: item?.recordedBy || req.authUser!.email
+            };
+          })
+          .slice(0, 50);
+      }
+
+      let nextTotalPaid: number = Number(existingUser.totalPaid ?? existingCompany?.totalPaid ?? 0) || 0;
+      if (totalPaid !== undefined) {
+        if (totalPaid === "" || totalPaid === null) {
+          nextTotalPaid = 0;
+        } else {
+          const parsedTotal = parseCurrencyInput(totalPaid);
+          if (parsedTotal === null || parsedTotal < 0) {
+            return res.status(400).json({ error: "Informe um valor total recebido válido (maior ou igual a zero)." });
+          }
+          nextTotalPaid = Math.round(parsedTotal * 100) / 100;
+        }
+      }
+
+      let nextLastAmount: number | null =
+        existingUser.lastPaymentAmount ?? existingCompany?.lastPaymentAmount ?? null;
+      if (lastPaymentAmount !== undefined) {
+        if (lastPaymentAmount === "" || lastPaymentAmount === null) {
+          nextLastAmount = null;
+        } else {
+          const parsedLast = parseCurrencyInput(lastPaymentAmount);
+          if (parsedLast === null || parsedLast < 0) {
+            return res.status(400).json({ error: "Informe um valor do último PIX válido." });
+          }
+          nextLastAmount = Math.round(parsedLast * 100) / 100;
+        }
+      }
+
+      let nextLastPayDateStr: string | null =
+        existingUser.lastPaymentDateStr ||
+        existingCompany?.lastPaymentDateStr ||
+        extractCalendarDateStr(existingUser.lastPaymentDate || existingCompany?.lastPaymentDate);
+      let nextLastPayDateIso: string | null =
+        existingUser.lastPaymentDate || existingCompany?.lastPaymentDate || null;
+
+      if (lastPaymentDate !== undefined) {
+        const extracted = extractCalendarDateStr(lastPaymentDate);
+        if (!extracted) {
+          nextLastPayDateStr = null;
+          nextLastPayDateIso = null;
+        } else {
+          nextLastPayDateStr = extracted;
+          nextLastPayDateIso = dateStrToNoonUtcIso(extracted);
+        }
+      }
+
+      const nextNotes =
+        paymentNotes !== undefined
+          ? String(paymentNotes).trim()
+          : (existingUser.paymentNotes || existingCompany?.paymentNotes || "");
+
+      const userUpdates: any = {
+        ...existingUser,
+        companyId,
+        totalPaid: nextTotalPaid,
+        lastPaymentAmount: nextLastAmount,
+        lastPaymentDate: nextLastPayDateIso,
+        lastPaymentDateStr: nextLastPayDateStr,
+        paymentNotes: nextNotes,
+        paymentHistory: nextHistory,
+        updatedAt: nowIso
+      };
+      await setDoc(doc(db, "users", userId), convertToFirestore(userUpdates));
+
+      if (!isSharedPrincipal) {
+        const companyUpdates: any = {
+          ...(existingCompany || {}),
+          id: companyId,
+          name: existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`,
+          ownerId: userId,
+          ownerEmail: emailLower,
+          totalPaid: nextTotalPaid,
+          lastPaymentAmount: nextLastAmount,
+          lastPaymentDate: nextLastPayDateIso,
+          lastPaymentDateStr: nextLastPayDateStr,
+          paymentNotes: nextNotes,
+          paymentHistory: nextHistory,
+          createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+        await setDoc(doc(db, "companies", companyId), convertToFirestore(companyUpdates));
+      }
+
+      res.json({
+        success: true,
+        totalPaid: nextTotalPaid,
+        lastPaymentAmount: nextLastAmount,
+        lastPaymentDateStr: nextLastPayDateStr,
+        paymentNotes: nextNotes,
+        paymentHistory: nextHistory,
+        message: "Valores de pagamento atualizados com sucesso!"
+      });
+    } catch (error: any) {
+      console.error("Super admin edit payments error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
   app.post("/api/super-admin/accounts/:userId/status", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.params.userId;
