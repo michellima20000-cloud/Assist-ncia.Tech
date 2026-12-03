@@ -36,7 +36,20 @@ const LEGACY_MASTER_EMAILS = new Set([
   "conserto.itec@gmail.com",
   "likaos.tomas@gmail.com"
 ]);
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+function deriveStableSessionSecret(): string {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  try {
+    const rawCfg = fs.readFileSync(path.join(process.cwd(), "firebase-applet-config.json"), "utf8");
+    const cfg = JSON.parse(rawCfg);
+    return crypto
+      .createHash("sha256")
+      .update(`minha-assistencia-session:${cfg.projectId || ""}:${cfg.apiKey || ""}:${cfg.appId || ""}`)
+      .digest("hex");
+  } catch {
+    return crypto.createHash("sha256").update(`minha-assistencia-session:${process.cwd()}`).digest("hex");
+  }
+}
+const SESSION_SECRET = deriveStableSessionSecret();
 
 // Define interface for local database types
 import {
@@ -474,7 +487,7 @@ function signSessionToken(user: { id: string; email: string; name?: string; role
     companyId: user.companyId || DEFAULT_COMPANY_ID,
     isSuperAdmin: Boolean(user.isSuperAdmin || isSuperAdminEmail(emailLower)),
     iat: Date.now(),
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000
+    exp: Date.now() + 365 * 24 * 60 * 60 * 1000
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const signature = crypto.createHmac("sha256", SESSION_SECRET).update(encodedPayload).digest("base64url");

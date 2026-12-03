@@ -54,11 +54,11 @@ type ActiveTab =
   | "personalizacao";
 
 export default function App() {
-  const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(() => getAuthUser());
+  const [token, setToken] = useState<string | null>(() => getAuthToken());
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     try {
-      const savedTab = sessionStorage.getItem("active_tab") as ActiveTab;
+      const savedTab = (localStorage.getItem("active_tab") || sessionStorage.getItem("active_tab")) as ActiveTab;
       if (savedTab) return savedTab;
     } catch (_) {}
     return "dashboard";
@@ -66,6 +66,7 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem("active_tab", activeTab);
       sessionStorage.setItem("active_tab", activeTab);
     } catch (_) {}
   }, [activeTab]);
@@ -271,6 +272,31 @@ TOTAL ESTIMADO: R$ ${Number(found.totalAmount || 0).toFixed(2)}`;
     fetch("/api/auth/me")
       .then(async res => {
         if (res.status === 401) {
+          const fbUser = auth.currentUser;
+          if (fbUser && fbUser.email) {
+            try {
+              const idToken = await fbUser.getIdToken();
+              const refreshRes = await fetch("/api/auth/firebase-login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  email: fbUser.email,
+                  name: fbUser.displayName || fbUser.email.split("@")[0],
+                  uid: fbUser.uid,
+                  idToken
+                })
+              });
+              if (refreshRes.ok) {
+                const refreshData = await refreshRes.json();
+                if (!cancelled && refreshData?.user && refreshData?.token) {
+                  setAuthSession(refreshData.user, refreshData.token);
+                  setCurrentUser(refreshData.user);
+                  setToken(refreshData.token);
+                  return null;
+                }
+              }
+            } catch (_) {}
+          }
           handleLogout();
           return null;
         }
@@ -309,6 +335,7 @@ TOTAL ESTIMADO: R$ ${Number(found.totalAmount || 0).toFixed(2)}`;
     try {
       localStorage.removeItem(`os_entrada_draft_${getActiveCompanyId()}`);
       localStorage.removeItem("os_entrada_draft");
+      localStorage.removeItem("active_tab");
       sessionStorage.removeItem("active_tab");
     } catch (_) {}
     clearAuthSession();
