@@ -1,9 +1,11 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { usePWAInstall } from '../lib/usePWAInstall';
-import { Download, Smartphone } from 'lucide-react';
+import { Smartphone, Download, CheckCircle, Sparkles } from 'lucide-react';
 
 export const PWAInstallButton: React.FC = () => {
-  const { isInstallable, isInstalled, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [showPromptModal, setShowPromptModal] = useState(false);
+  const [installing, setInstalling] = useState(false);
 
   // If already running as an installed PWA, hide the button
   if (isInstalled) {
@@ -12,63 +14,74 @@ export const PWAInstallButton: React.FC = () => {
 
   const handleInstallClick = async () => {
     if (isInstallable) {
+      setInstalling(true);
       const success = await install();
+      setInstalling(false);
       if (success) return;
     }
-
-    // Automatically download an instant app launcher file so the user gets a downloaded app shortcut immediately
-    const appUrl = window.location.origin + window.location.pathname;
-    const launcherHtml = `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-<meta charset="UTF-8">
-<title>Minha Assistência.Tech</title>
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="manifest" href="${window.location.origin}/manifest.webmanifest">
-<style>
-body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f17; color: white; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; text-align: center; padding: 20px; }
-.card { background: #1e293b; border: 1px solid #334155; padding: 32px; border-radius: 24px; max-width: 400px; width: 100%; box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.5); }
-.btn { display: inline-block; margin-top: 20px; background: #2563eb; color: white; font-weight: bold; padding: 14px 28px; border-radius: 12px; text-decoration: none; transition: background 0.2s; box-shadow: 0 4px 6px -1px rgb(37 99 235 / 0.3); }
-.btn:hover { background: #1d4ed8; }
-p { color: #94a3b8; font-size: 14px; line-height: 1.5; margin-top: 12px; }
-</style>
-</head>
-<body>
-<div class="card">
-  <h2>Minha Assistência.Tech</h2>
-  <p>Atalho de inicialização rápida do sistema de gestão.</p>
-  <a href="${appUrl}" class="btn" target="_blank">Abrir Sistema Agora</a>
-</div>
-<script>
-  setTimeout(function() {
-    window.location.href = "${appUrl}";
-  }, 500);
-</script>
-</body>
-</html>`;
-
-    const blob = new Blob([launcherHtml], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'MinhaAssistenciaTech.html';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setShowPromptModal(true);
   };
 
   return (
-    <button
-      onClick={handleInstallClick}
-      className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white transition flex items-center justify-center gap-1.5 text-xs font-extrabold shadow-md cursor-pointer"
-      title="Baixar e Instalar Aplicativo Automaticamente"
-    >
-      <Download className="w-4 h-4 shrink-0 animate-bounce text-blue-100" />
-      <Smartphone className="w-4 h-4 shrink-0 hidden sm:inline" />
-      <span>BAIXAR APP</span>
-    </button>
+    <>
+      <button
+        onClick={handleInstallClick}
+        disabled={installing}
+        className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white transition flex items-center justify-center gap-1.5 text-xs font-extrabold shadow-md cursor-pointer disabled:opacity-50"
+        title="Instalar Aplicativo Oficial na Tela Inicial"
+      >
+        <Download className="w-4 h-4 shrink-0 animate-bounce text-blue-100" />
+        <Smartphone className="w-4 h-4 shrink-0 hidden sm:inline" />
+        <span>{installing ? "INSTALANDO..." : "INSTALAR APP"}</span>
+      </button>
+
+      {showPromptModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4 animate-fadeIn">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-6 shadow-2xl text-slate-100 relative">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-12 h-12 rounded-2xl bg-blue-600/25 border border-blue-500/40 flex items-center justify-center text-blue-400">
+                <Sparkles className="w-6 h-6 animate-pulse" />
+              </div>
+              <div>
+                <h3 className="text-base font-black tracking-tight">Instalar Aplicativo</h3>
+                <p className="text-xs text-slate-400">Adicione Minha Assistência.Tech à tela inicial</p>
+              </div>
+            </div>
+
+            <div className="space-y-3 text-sm text-slate-300 bg-slate-800/60 p-4 rounded-xl border border-slate-700/60 mb-5">
+              {isIOS ? (
+                <>
+                  <p className="font-bold text-amber-400">Como instalar no iPhone / iPad (Safari):</p>
+                  <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-300">
+                    <li>Toque no ícone de <strong>Compartilhar</strong> na barra do navegador.</li>
+                    <li>Selecione <strong>Adicionar à Tela de Início</strong>.</li>
+                    <li>Confirme em <strong>Adicionar</strong>. O ícone aparecerá na sua tela inicial como um app normal!</li>
+                  </ol>
+                </>
+              ) : (
+                <>
+                  <p className="font-bold text-blue-400">Instalação na Tela Inicial:</p>
+                  <p className="text-xs text-slate-300">
+                    Para instalar o aplicativo oficial com ícone na tela inicial do seu celular ou computador:
+                  </p>
+                  <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-300 mt-2">
+                    <li>Abra o menu do seu navegador (três pontinhos no canto superior).</li>
+                    <li>Toque em <strong>Instalar aplicativo</strong> ou <strong>Adicionar à tela inicial</strong>.</li>
+                    <li>O atalho oficial será criado instantaneamente!</li>
+                  </ol>
+                </>
+              )}
+            </div>
+
+            <button
+              onClick={() => setShowPromptModal(false)}
+              className="w-full rounded-xl bg-blue-600 hover:bg-blue-700 py-2.5 text-xs font-extrabold text-white transition shadow-md cursor-pointer"
+            >
+              Entendido
+            </button>
+          </div>
+        </div>
+      )}
+    </>
   );
 };
