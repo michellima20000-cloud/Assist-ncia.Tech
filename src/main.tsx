@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import { handleClientRoute } from './lib/clientRouter.ts';
+import { getAuthToken } from './lib/authSession.ts';
 
 // Silence benign dev-only Vite HMR WebSocket connection errors and third-party extension errors
 if (typeof window !== 'undefined') {
@@ -67,18 +68,29 @@ const interceptFetch = function (input: RequestInfo | URL, init?: RequestInit) {
 
   if (pathname.startsWith("/api/")) {
     const fetchFn = activeFetch || window.fetch;
-    return fetchFn(input, init)
+    const token = getAuthToken();
+    let finalInit: RequestInit | undefined = init;
+    if (token) {
+      const headers = new Headers(
+        init?.headers || (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined)
+      );
+      if (!headers.has("Authorization")) {
+        headers.set("Authorization", `Bearer ${token}`);
+      }
+      finalInit = { ...(init || {}), headers };
+    }
+    return fetchFn(input, finalInit)
       .then((res) => {
         // If the server responded with 404 or text/html on an API route, try client fallback
         const contentType = res.headers.get("content-type") || "";
         if (res.status === 404 || contentType.includes("text/html")) {
-          return handleClientRoute(urlStr, init).catch(() => res);
+          return handleClientRoute(urlStr, finalInit).catch(() => res);
         }
         return res;
       })
       .catch((err) => {
         console.warn("Backend API fetch failed, falling back to client router:", err);
-        return handleClientRoute(urlStr, init);
+        return handleClientRoute(urlStr, finalInit);
       });
   }
 

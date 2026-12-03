@@ -140,93 +140,35 @@ export default function ChecklistPrintModal({
   };
 
   // Primary Print Action: Guarantees user gets the print document immediately
-  const docTitle = isBlank
-    ? "Checklist de Entrada em Branco (Balcão Manual)"
-    : `Checklist #${effectiveChecklist?.numeroDoc || "Entrada"} - ${effectiveChecklist?.clienteNome || "Cliente"}`;
-
   const handlePrint = () => {
     setIsPrinting(true);
-    setStatusNotice("Abrindo caixa de impressão...");
+    setStatusNotice("Iniciando impressão e gerando PDF...");
 
-    // Store in sessionStorage so standalone print page has draft data
     try {
-      if (effectiveChecklist) {
-        sessionStorage.setItem("active_print_checklist", JSON.stringify(effectiveChecklist));
-      }
-    } catch (_) {}
+      // 1. Generate clean vector PDF and trigger download so the document is always saved & ready
+      const doc = generateChecklistPDF(effectiveChecklist, isBlank, companyName, companyPhone, companyCnpj);
+      const fileName = isBlank
+        ? "checklist-manual-balcao.pdf"
+        : `checklist-${effectiveChecklist?.numeroDoc || "entrada"}.pdf`;
 
-    // Method 1: Open clean popup window with self-contained printable HTML
-    let opened = false;
-    try {
-      const printWin = window.open("", "_blank", "width=850,height=950");
-      if (printWin) {
-        opened = true;
-        printWin.document.open();
-        printWin.document.write(`<!DOCTYPE html>
-<html lang="pt-BR">
-  <head>
-    <meta charset="utf-8" />
-    <title>${docTitle}</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <style>
-      @page { size: A4 portrait; margin: 6mm 8mm; }
-      *, *::before, *::after { box-sizing: border-box; }
-      html, body {
-        margin: 0 !important;
-        padding: 0 !important;
-        background: #ffffff !important;
-        color: #000000 !important;
-        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif !important;
-        -webkit-print-color-adjust: exact !important;
-        print-color-adjust: exact !important;
-      }
-      .checklist-print-sheet {
-        width: 100% !important;
-        max-width: 210mm !important;
-        margin: 0 auto !important;
-        padding: 4mm !important;
-      }
-    </style>
-  </head>
-  <body>
-    <div class="checklist-print-sheet">
-      ${printAreaRef.current?.innerHTML || ""}
-    </div>
-    <script>
-      window.onload = function() {
-        window.focus();
-        setTimeout(function() {
+      doc.save(fileName);
+
+      // 2. Try window.print() if allowed by host
+      setTimeout(() => {
+        try {
           window.print();
-        }, 300);
-      };
-    </script>
-  </body>
-</html>`);
-        printWin.document.close();
-        printWin.focus();
+        } catch (_) {}
         setIsPrinting(false);
-        setStatusNotice("Janela de impressão aberta!");
-        setTimeout(() => setStatusNotice(null), 3000);
-        return;
-      }
-    } catch (popupErr) {
-      console.warn("Popup blocked or not allowed, trying direct window.print:", popupErr);
-    }
-
-    // Method 2: Direct window.print()
-    try {
-      window.print();
-    } catch (_) {}
-
-    // Method 3: Download PDF as backup if window wasn't opened
-    if (!opened) {
+        setStatusNotice("PDF baixado para impressão! Se a impressora não abrir, use o botão 'Nova Aba' ao lado.");
+        setTimeout(() => setStatusNotice(null), 6000);
+      }, 400);
+    } catch (err) {
+      console.error("Print error:", err);
       try {
-        const doc = generateChecklistPDF(effectiveChecklist, isBlank, companyName, companyPhone, companyCnpj);
-        doc.save(isBlank ? "checklist-manual-balcao.pdf" : `checklist-${effectiveChecklist?.numeroDoc || "entrada"}.pdf`);
+        window.print();
       } catch (_) {}
+      setIsPrinting(false);
     }
-
-    setIsPrinting(false);
   };
 
   // Dedicated URL that escapes iframe sandbox

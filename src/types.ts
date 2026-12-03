@@ -5,6 +5,7 @@ export interface Company {
   name: string;
   slug?: string;
   email?: string;
+  ownerId?: string;
   ownerEmail?: string;
   ownerName?: string;
   phone?: string;
@@ -12,7 +13,35 @@ export interface Company {
   cnpj?: string;
   address?: string;
   plan?: string;
+  status?: string;
   active?: boolean;
+  expiresAt?: string | null;
+  expiresDate?: string | null;
+  daysPaid?: number | null;
+  lastPaymentDate?: string;
+  lastPaymentDateStr?: string;
+  lastPaymentAmount?: number;
+  monthlyAmount?: number | null;
+  totalPaid?: number;
+  paymentHistory?: Array<{
+    date: string;
+    dateStr?: string;
+    amount: number;
+    days?: number | null;
+    expiresDate?: string | null;
+    notes?: string;
+    recordedBy?: string;
+  }>;
+  paymentNotice?: {
+    date: string;
+    dateStr: string;
+    amount: number;
+    notes?: string;
+    status: 'pending' | 'confirmed';
+  } | null;
+  paymentNotes?: string;
+  activatedAt?: string;
+  activatedBy?: string;
   createdAt: string;
   updatedAt?: string;
   userCount?: number;
@@ -40,15 +69,49 @@ export interface User {
   extraAccounts?: number; // 0, 1, 2 etc.
   subscriptionStatus?: 'active' | 'trial' | 'pending_pix' | 'expired';
   trialEndsAt?: string; // Data ISO ex: "2026-10-15"
-  expiresAt?: string; // Data ISO ex: "2026-10-01"
+  expiresAt?: string | null; // Data ISO ex: "2026-10-01"
+  expiresDate?: string | null; // Data calendário YYYY-MM-DD
+  daysRemaining?: number | null;
   daysPaid?: number; // dias pagos
   lastPaymentDate?: string;
+  lastPaymentDateStr?: string;
   lastPaymentAmount?: number;
+  monthlyAmount?: number | null;
+  totalPaid?: number;
+  paymentHistory?: Array<{
+    date: string;
+    dateStr?: string;
+    amount: number;
+    days?: number | null;
+    expiresDate?: string | null;
+    notes?: string;
+    recordedBy?: string;
+  }>;
+  paymentNotice?: {
+    date: string;
+    dateStr: string;
+    amount: number;
+    notes?: string;
+    status: 'pending' | 'confirmed';
+  } | null;
   comprovanteUrl?: string;
   paymentNotes?: string;
   createdAt?: string;
   activatedAt?: string;
   activatedBy?: string;
+  isSuperAdmin?: boolean;
+}
+
+export interface BillingConfig {
+  pixKey: string;
+  pixKeyType: 'cpf' | 'cnpj' | 'phone' | 'email' | 'random';
+  receiverName: string;
+  receiverCity: string;
+  defaultMonthlyAmount: number;
+  reminderDays: number;
+  whatsapp?: string;
+  instructions?: string;
+  updatedAt?: string;
 }
 
 export interface PixConfig {

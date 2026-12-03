@@ -1,6 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import { fileURLToPath } from "url";
 import { initializeApp } from "firebase/app";
@@ -26,6 +27,10 @@ import {
 
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), "database.json");
+const DEFAULT_COMPANY_ID = "comp-principal";
+const SUPER_ADMIN_EMAILS = new Set(["michel.lima20000@gmail.com"]);
+const LEGACY_MASTER_EMAILS = new Set(["michel.lima20000@gmail.com", "admin@minhaassistencia.com"]);
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
 
 // Define interface for local database types
 import {
@@ -42,8 +47,21 @@ import {
   Item,
   Venda,
   VendaItem,
-  Checklist
+  Checklist,
+  BillingConfig
 } from "./src/types.ts";
+import {
+  getTodayBrazilDateStr,
+  extractCalendarDateStr,
+  addDaysToDateStr,
+  addMonthsSameDay,
+  dateStrToBrazilEndOfDayIso,
+  dateStrToNoonUtcIso,
+  diffCalendarDays,
+  getDaysRemainingFromExpiration,
+  formatDateStrBR,
+  parseCurrencyInput
+} from "./src/lib/dateUtils.ts";
 
 // Initialize Firebase Client SDK with configuration from firebase-applet-config.json
 const configPath = path.join(process.cwd(), "firebase-applet-config.json");
@@ -146,6 +164,453 @@ async function getCollection<T>(collectionName: string): Promise<T[]> {
   return list;
 }
 
+// Multi-tenant & Auth helpers
+function isSuperAdminEmail(email?: string | null): boolean {
+  return SUPER_ADMIN_EMAILS.has(String(email || "").trim().toLowerCase());
+}
+
+function resolveEffectiveCompanyId(docData: any): string {
+  if (docData && typeof docData.companyId === "string" && docData.companyId.trim()) {
+    return docData.companyId.trim();
+  }
+  return DEFAULT_COMPANY_ID;
+}
+
+function resolveUserCompanyId(userData: any): string {
+  if (!userData) return DEFAULT_COMPANY_ID;
+  const emailLower = String(userData.email || "").trim().toLowerCase();
+  const explicitCompanyId = typeof userData.companyId === "string" ? userData.companyId.trim() : "";
+
+  if (explicitCompanyId) {
+    return explicitCompanyId;
+  }
+
+  if (
+    isSuperAdminEmail(emailLower) ||
+    LEGACY_MASTER_EMAILS.has(emailLower) ||
+    userData.id === "u-1" ||
+    userData.id === "u-admin-master"
+  ) {
+    return DEFAULT_COMPANY_ID;
+  }
+
+  // Separate non-master legacy admins into their own isolated tenant automatically
+  if (userData.role === "admin" && userData.id) {
+    return `comp-legacy-${userData.id}`;
+  }
+
+  return DEFAULT_COMPANY_ID;
+}
+
+function belongsToCompany(docData: any, companyId: string): boolean {
+  return resolveEffectiveCompanyId(docData) === companyId;
+}
+
+function getConfigDocId(baseKey: string, companyId: string): string {
+  return companyId === DEFAULT_COMPANY_ID ? baseKey : `${baseKey}__${companyId}`;
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt:${salt}:${derived}`;
+}
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a).digest();
+  const hashB = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function verifyPassword(password: string, userData: any, emailLower: string): boolean {
+  if (!password) return false;
+  if (userData?.passwordHash && typeof userData.passwordHash === "string" && userData.passwordHash.startsWith("scrypt:")) {
+    const parts = userData.passwordHash.split(":");
+    if (parts.length === 3) {
+      const [, salt, storedHex] = parts;
+      const derivedBuf = crypto.scryptSync(password, salt, 64);
+      const storedBuf = Buffer.from(storedHex, "hex");
+      if (derivedBuf.length === storedBuf.length && crypto.timingSafeEqual(derivedBuf, storedBuf)) {
+        return true;
+      }
+      return false;
+    }
+  }
+  if (userData?.password !== undefined && userData?.password !== null && String(userData.password).length > 0) {
+    if (safeEqualStrings(String(password), String(userData.password))) {
+      return true;
+    }
+  }
+  // Legacy fallback ONLY for untouched legacy master emails without passwordHash
+  if (LEGACY_MASTER_EMAILS.has(emailLower) && !userData?.passwordHash) {
+    return safeEqualStrings(password, "admin") || safeEqualStrings(password, "88122526Mi@#$");
+  }
+  return false;
+}
+
+function sanitizeUser(
+  u: any,
+  extra?: { expiresAt?: string | null; expiresDate?: string | null; daysRemaining?: number | null }
+): any {
+  if (!u) return u;
+  const { password: _p, passwordHash: _ph, ...clean } = u;
+  const emailLower = String(u.email || "").trim().toLowerCase();
+  const expiresAtVal = extra?.expiresAt !== undefined ? extra.expiresAt : (u.expiresAt ?? null);
+  const expiresDateVal =
+    extra?.expiresDate !== undefined
+      ? extra.expiresDate
+      : (u.expiresDate || extractCalendarDateStr(expiresAtVal));
+  const daysRemVal =
+    extra?.daysRemaining !== undefined
+      ? extra.daysRemaining
+      : (expiresDateVal ? getDaysRemainingFromExpiration(expiresAtVal, expiresDateVal).daysRemaining : null);
+
+  return {
+    ...clean,
+    companyId: resolveUserCompanyId(u),
+    isSuperAdmin: isSuperAdminEmail(emailLower),
+    ...(extra?.expiresAt !== undefined ? { expiresAt: expiresAtVal } : {}),
+    ...(expiresDateVal ? { expiresDate: expiresDateVal } : {}),
+    ...(daysRemVal !== null && daysRemVal !== undefined ? { daysRemaining: daysRemVal } : {})
+  };
+}
+
+function evaluateUserAccess(
+  userData: any,
+  companyData?: any,
+  ownerAdminData?: any
+): {
+  allowed: boolean;
+  pendingApproval?: boolean;
+  expired?: boolean;
+  message?: string;
+  expiresAt?: string | null;
+  expiresDate?: string | null;
+  daysRemaining?: number | null;
+} {
+  const emailLower = String(userData?.email || "").trim().toLowerCase();
+  if (isSuperAdminEmail(emailLower) || LEGACY_MASTER_EMAILS.has(emailLower)) {
+    return { allowed: true, expiresAt: null, expiresDate: null, daysRemaining: null };
+  }
+
+  const uStatus = String(userData?.status || "").toLowerCase();
+  const cStatus = String(companyData?.status || "").toLowerCase();
+  const oStatus = String(ownerAdminData?.status || "").toLowerCase();
+
+  if (
+    uStatus === "inactive" ||
+    uStatus === "inativo" ||
+    uStatus === "bloqueado" ||
+    cStatus === "bloqueado" ||
+    cStatus === "suspended" ||
+    oStatus === "bloqueado" ||
+    oStatus === "inactive" ||
+    oStatus === "inativo"
+  ) {
+    return {
+      allowed: false,
+      message: "Sua conta está desativada ou bloqueada pelo Administrador Principal."
+    };
+  }
+
+  if (uStatus === "pendente" || cStatus === "pendente" || oStatus === "pendente") {
+    return {
+      allowed: false,
+      pendingApproval: true,
+      message: "Conta registrada! Aguardando liberação e ativação pelo Administrador Principal após pagamento."
+    };
+  }
+
+  const effectiveExpiresAt = userData?.expiresAt || companyData?.expiresAt || ownerAdminData?.expiresAt || null;
+  const effectiveExpiresDate =
+    userData?.expiresDate ||
+    companyData?.expiresDate ||
+    ownerAdminData?.expiresDate ||
+    extractCalendarDateStr(effectiveExpiresAt);
+
+  if (effectiveExpiresDate || effectiveExpiresAt) {
+    const { daysRemaining, isExpired, expiresDateStr } = getDaysRemainingFromExpiration(
+      effectiveExpiresAt,
+      effectiveExpiresDate
+    );
+    if (isExpired) {
+      return {
+        allowed: false,
+        expired: true,
+        expiresAt: effectiveExpiresAt,
+        expiresDate: expiresDateStr,
+        daysRemaining,
+        message: "Seu tempo de acesso expirou! Realize o pagamento e solicite a renovação ao Administrador Principal."
+      };
+    }
+    return {
+      allowed: true,
+      expiresAt: effectiveExpiresAt,
+      expiresDate: expiresDateStr,
+      daysRemaining
+    };
+  }
+
+  return { allowed: true, expiresAt: null, expiresDate: null, daysRemaining: null };
+}
+
+interface AuthUserContext {
+  id: string;
+  email: string;
+  name: string;
+  role: "admin" | "employee";
+  companyId: string;
+  isSuperAdmin: boolean;
+  expiresAt?: string | null;
+  expiresDate?: string | null;
+  daysRemaining?: number | null;
+  lastPaymentDateStr?: string | null;
+  lastPaymentAmount?: number | null;
+  monthlyAmount?: number | null;
+  paymentNotice?: any;
+}
+
+const DEFAULT_BILLING_CONFIG: BillingConfig = {
+  pixKey: "michel.lima20000@gmail.com",
+  pixKeyType: "email",
+  receiverName: "Michel Lima",
+  receiverCity: "SAO PAULO",
+  defaultMonthlyAmount: 60,
+  reminderDays: 5,
+  whatsapp: "",
+  instructions: "Realize o pagamento via PIX para manter o acesso ativo sem interrupções."
+};
+
+async function getSuperAdminBillingConfig(): Promise<BillingConfig> {
+  try {
+    const docData = await getDocument<any>("config", "super_admin_billing");
+    if (!docData) return { ...DEFAULT_BILLING_CONFIG };
+    return {
+      pixKey: String(docData.pixKey || DEFAULT_BILLING_CONFIG.pixKey).trim(),
+      pixKeyType: docData.pixKeyType || DEFAULT_BILLING_CONFIG.pixKeyType,
+      receiverName: String(docData.receiverName || DEFAULT_BILLING_CONFIG.receiverName).trim(),
+      receiverCity: String(docData.receiverCity || DEFAULT_BILLING_CONFIG.receiverCity).trim(),
+      defaultMonthlyAmount: Number(docData.defaultMonthlyAmount) > 0 ? Number(docData.defaultMonthlyAmount) : DEFAULT_BILLING_CONFIG.defaultMonthlyAmount,
+      reminderDays: Math.max(1, Math.min(30, Number(docData.reminderDays) || 5)),
+      whatsapp: String(docData.whatsapp || "").trim(),
+      instructions: String(docData.instructions || DEFAULT_BILLING_CONFIG.instructions).trim(),
+      updatedAt: docData.updatedAt || undefined
+    };
+  } catch {
+    return { ...DEFAULT_BILLING_CONFIG };
+  }
+}
+
+function resolveAccountMonthlyAmount(userData: any, companyData?: any, ownerAdminData?: any, defaultAmt: number = 60): number {
+  const candidates = [
+    userData?.monthlyAmount,
+    companyData?.monthlyAmount,
+    ownerAdminData?.monthlyAmount,
+    userData?.lastPaymentAmount,
+    companyData?.lastPaymentAmount,
+    ownerAdminData?.lastPaymentAmount
+  ];
+  for (const c of candidates) {
+    const num = Number(c);
+    if (c !== null && c !== undefined && isFinite(num) && num > 0) {
+      return Math.round(num * 100) / 100;
+    }
+  }
+  return Math.round((Number(defaultAmt) || 60) * 100) / 100;
+}
+
+async function buildBillingPayload(userData: any, companyData?: any, ownerAdminData?: any) {
+  const cfg = await getSuperAdminBillingConfig();
+  const access = evaluateUserAccess(userData, companyData, ownerAdminData);
+  const amount = resolveAccountMonthlyAmount(userData, companyData, ownerAdminData, cfg.defaultMonthlyAmount);
+  const lastPayStr =
+    userData?.lastPaymentDateStr ||
+    companyData?.lastPaymentDateStr ||
+    extractCalendarDateStr(userData?.lastPaymentDate || companyData?.lastPaymentDate) ||
+    null;
+  const notice = userData?.paymentNotice || companyData?.paymentNotice || ownerAdminData?.paymentNotice || null;
+
+  return {
+    userId: userData?.id,
+    email: String(userData?.email || "").trim().toLowerCase(),
+    name: userData?.name || "",
+    companyName: userData?.companyName || companyData?.name || "Sua Assistência",
+    expiresAt: access.expiresAt ?? null,
+    expiresDate: access.expiresDate ?? null,
+    daysRemaining: access.daysRemaining ?? null,
+    isExpired: Boolean(access.expired),
+    lastPaymentDateStr: lastPayStr,
+    monthlyAmount: amount,
+    amount,
+    paymentNotice: notice,
+    pixKey: cfg.pixKey,
+    pixKeyType: cfg.pixKeyType,
+    receiverName: cfg.receiverName,
+    receiverCity: cfg.receiverCity,
+    defaultMonthlyAmount: cfg.defaultMonthlyAmount,
+    reminderDays: cfg.reminderDays,
+    whatsapp: cfg.whatsapp || "",
+    instructions: cfg.instructions || ""
+  };
+}
+
+interface AuthenticatedRequest extends express.Request {
+  authUser?: AuthUserContext;
+}
+
+function signSessionToken(user: { id: string; email: string; name?: string; role: string; companyId: string; isSuperAdmin?: boolean }): string {
+  const emailLower = String(user.email || "").trim().toLowerCase();
+  const payload = {
+    id: user.id,
+    email: emailLower,
+    name: user.name || "",
+    role: user.role === "admin" ? "admin" : "employee",
+    companyId: user.companyId || DEFAULT_COMPANY_ID,
+    isSuperAdmin: Boolean(user.isSuperAdmin || isSuperAdminEmail(emailLower)),
+    iat: Date.now(),
+    exp: Date.now() + 7 * 24 * 60 * 60 * 1000
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = crypto.createHmac("sha256", SESSION_SECRET).update(encodedPayload).digest("base64url");
+  return `${encodedPayload}.${signature}`;
+}
+
+function verifySessionToken(token: string): AuthUserContext | null {
+  try {
+    if (!token || !token.includes(".")) return null;
+    const [encodedPayload, sig] = token.split(".");
+    if (!encodedPayload || !sig) return null;
+    const expectedSig = crypto.createHmac("sha256", SESSION_SECRET).update(encodedPayload).digest("base64url");
+    if (!safeEqualStrings(sig, expectedSig)) return null;
+    const parsed = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
+    if (!parsed || !parsed.id || !parsed.exp || Date.now() > parsed.exp) return null;
+    const emailLower = String(parsed.email || "").toLowerCase();
+    return {
+      id: String(parsed.id),
+      email: emailLower,
+      name: String(parsed.name || ""),
+      role: parsed.role === "admin" ? "admin" : "employee",
+      companyId: String(parsed.companyId || DEFAULT_COMPANY_ID),
+      isSuperAdmin: isSuperAdminEmail(emailLower)
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function authenticateRequest(req: AuthenticatedRequest): Promise<AuthUserContext | null> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  const tokenUser = verifySessionToken(token);
+  if (!tokenUser) return null;
+
+  if (tokenUser.id === "u-admin-master" && LEGACY_MASTER_EMAILS.has(tokenUser.email)) {
+    return {
+      ...tokenUser,
+      isSuperAdmin: isSuperAdminEmail(tokenUser.email)
+    };
+  }
+
+  const dbUser = await getDocument<any>("users", tokenUser.id);
+  if (!dbUser) return null;
+
+  const emailLower = String(dbUser.email || tokenUser.email).trim().toLowerCase();
+  const userCompanyId = resolveUserCompanyId(dbUser);
+  const companyDoc = userCompanyId !== DEFAULT_COMPANY_ID ? await getDocument<any>("companies", userCompanyId) : null;
+
+  let ownerAdminDoc: any = null;
+  if (dbUser.role !== "admin") {
+    const allUsers = await getCollection<any>("users");
+    if (dbUser.createdBy) {
+      ownerAdminDoc = allUsers.find(u => u.id === dbUser.createdBy && u.role === "admin") || null;
+    } else if (userCompanyId !== DEFAULT_COMPANY_ID) {
+      ownerAdminDoc = allUsers.find(u => resolveUserCompanyId(u) === userCompanyId && u.role === "admin") || null;
+    }
+  }
+
+  const access = evaluateUserAccess(dbUser, companyDoc, ownerAdminDoc);
+  if (!access.allowed) {
+    return null;
+  }
+
+  const effectiveRole: "admin" | "employee" =
+    dbUser.role === "admin" || LEGACY_MASTER_EMAILS.has(emailLower) ? "admin" : "employee";
+
+  const lastPayStr =
+    dbUser.lastPaymentDateStr ||
+    companyDoc?.lastPaymentDateStr ||
+    extractCalendarDateStr(dbUser.lastPaymentDate || companyDoc?.lastPaymentDate) ||
+    null;
+
+  return {
+    id: dbUser.id,
+    email: emailLower,
+    name: dbUser.name || tokenUser.name,
+    role: effectiveRole,
+    companyId: userCompanyId,
+    isSuperAdmin: isSuperAdminEmail(emailLower),
+    expiresAt: access.expiresAt ?? null,
+    expiresDate: access.expiresDate ?? null,
+    daysRemaining: access.daysRemaining ?? null,
+    lastPaymentDateStr: lastPayStr,
+    lastPaymentAmount: dbUser.lastPaymentAmount ?? companyDoc?.lastPaymentAmount ?? null,
+    monthlyAmount: dbUser.monthlyAmount ?? companyDoc?.monthlyAmount ?? dbUser.lastPaymentAmount ?? companyDoc?.lastPaymentAmount ?? null,
+    paymentNotice: dbUser.paymentNotice ?? companyDoc?.paymentNotice ?? ownerAdminDoc?.paymentNotice ?? null
+  };
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  try {
+    const authUser = await authenticateRequest(req);
+    if (!authUser) {
+      return res.status(401).json({ message: "Sessão expirada, conta inativa ou não autenticada. Faça login novamente." });
+    }
+    req.authUser = authUser;
+    next();
+  } catch (err: any) {
+    return res.status(401).json({ message: "Falha na autenticação." });
+  }
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  if (!req.authUser) {
+    return res.status(401).json({ message: "Não autenticado." });
+  }
+  if (req.authUser.role !== "admin") {
+    return res.status(403).json({ message: "Acesso restrito a administradores." });
+  }
+  next();
+}
+
+function requireSuperAdmin(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  if (!req.authUser) {
+    return res.status(401).json({ message: "Não autenticado." });
+  }
+  if (!req.authUser.isSuperAdmin) {
+    return res.status(403).json({ message: "Acesso exclusivo ao Administrador Supremo." });
+  }
+  next();
+}
+
+async function getCollectionForCompany<T>(collectionName: string, companyId: string): Promise<T[]> {
+  const all = await getCollection<T>(collectionName);
+  return all.filter((item: any) => belongsToCompany(item, companyId));
+}
+
+async function findUserByEmail(emailLower: string): Promise<any | null> {
+  const colRef = collection(db, "users");
+  const q = query(colRef, where("email", "==", emailLower), limit(1));
+  const snapshot = await getDocs(q);
+  if (!snapshot.empty) {
+    const d = snapshot.docs[0];
+    return convertFromFirestore({ id: d.id, ...d.data() });
+  }
+  // Fallback case-insensitive search for legacy records
+  const allUsers = await getCollection<any>("users");
+  return allUsers.find(u => String(u.email || "").trim().toLowerCase() === emailLower) || null;
+}
+
 async function getDocument<T>(collectionName: string, docId: string): Promise<T | null> {
   const docRef = doc(db, collectionName, docId);
   const docSnap = await getDoc(docRef);
@@ -169,7 +634,7 @@ async function setDocument(collectionName: string, docId: string, data: any): Pr
   }
   payload.updatedAt = now;
   if (!payload.createdBy) {
-    payload.createdBy = "u-1"; // Default to u-1 admin
+    payload.createdBy = "u-1";
   }
   
   await setDoc(docRef, payload, { merge: true });
@@ -358,108 +823,351 @@ async function startServer() {
     }
   });
 
-  // Handle Firebase authenticated session (Google Sign-In or Email Password sign-in)
+  // Register new independent store account (Multi-tenant; starts pendente awaiting Super Admin activation)
+  app.post("/api/auth/register", async (req, res) => {
+    try {
+      const { name, companyName, email, password, phone } = req.body || {};
+      const emailLower = String(email || "").trim().toLowerCase();
+      const cleanName = String(name || "").trim();
+      const cleanPassword = String(password || "");
+      const cleanPhone = String(phone || "").trim();
+
+      if (!emailLower || !emailLower.includes("@") || !emailLower.includes(".")) {
+        return res.status(400).json({ message: "Informe um e-mail válido." });
+      }
+      if (cleanPassword.length < 6) {
+        return res.status(400).json({ message: "A senha deve ter pelo menos 6 caracteres." });
+      }
+
+      const existing = await findUserByEmail(emailLower);
+      if (existing || LEGACY_MASTER_EMAILS.has(emailLower)) {
+        return res.status(409).json({ message: "Este e-mail já está cadastrado. Faça login para acessar sua conta." });
+      }
+
+      const nowIso = new Date().toISOString();
+      const companyId = "comp-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+      const userId = "u-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+      const displayName = cleanName || emailLower.split("@")[0];
+      const storeName = String(companyName || "").trim() || `Assistência de ${displayName}`;
+
+      const companyDoc = {
+        id: companyId,
+        name: storeName,
+        ownerId: userId,
+        ownerName: displayName,
+        ownerEmail: emailLower,
+        phone: cleanPhone,
+        plan: "free",
+        status: "pendente",
+        expiresAt: null,
+        maxUsers: 10,
+        maxOrdersPerMonth: 1000,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      await setDoc(doc(db, "companies", companyId), convertToFirestore(companyDoc));
+
+      const newUserDoc: any = {
+        id: userId,
+        name: displayName,
+        email: emailLower,
+        phone: cleanPhone,
+        passwordHash: hashPassword(cleanPassword),
+        role: "admin",
+        status: "pendente",
+        expiresAt: null,
+        companyId,
+        companyName: storeName,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        createdBy: userId
+      };
+      await setDoc(doc(db, "users", userId), convertToFirestore(newUserDoc));
+
+      // Initialize isolated per-tenant config so it starts clean at OS-0001
+      await setDoc(doc(db, "config", getConfigDocId("main", companyId)), convertToFirestore({
+        nextControlNumber: 1,
+        printerConfigured: false,
+        hasBeenCleared: true,
+        companyId,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        createdBy: userId
+      }));
+
+      await setDoc(doc(db, "config", getConfigDocId("theme", companyId)), convertToFirestore({
+        mode: "light",
+        primaryColor: "#1E88E5",
+        headerColor: "#1E88E5",
+        headerStyle: "primary",
+        cardContrast: "normal",
+        companyName: storeName,
+        logoUrl: "",
+        showLogoInHeader: true,
+        showLogoAsBackground: true,
+        backgroundLogoOpacity: 0.07,
+        companyId,
+        updatedAt: nowIso
+      }));
+
+      return res.status(201).json({
+        pendingApproval: true,
+        user: sanitizeUser(newUserDoc),
+        message: "Conta cadastrada com sucesso! Aguardando liberação e ativação do acesso pelo Administrador Principal após pagamento."
+      });
+    } catch (error: any) {
+      console.error("Register error:", error);
+      return res.status(500).json({ message: "Erro ao criar conta.", error: error.message });
+    }
+  });
+
+  // Handle Firebase authenticated session (Google Sign-In or Firebase Email/Password)
   app.post("/api/auth/firebase-login", async (req, res) => {
     try {
-      const { email, name, uid } = req.body;
+      const { email, name, uid, idToken, companyName, phone } = req.body || {};
       if (!email) {
         return res.status(400).json({ message: "E-mail é obrigatório." });
       }
 
-      const emailLower = String(email).toLowerCase();
-      const colRef = collection(db, "users");
-      const q = query(colRef, where("email", "==", emailLower), limit(1));
-      const snapshot = await getDocs(q);
+      const emailLower = String(email).trim().toLowerCase();
+
+      // Verify Firebase idToken with Firebase Auth REST API when provided
+      if (idToken) {
+        try {
+          const fbConfig = JSON.parse(fs.readFileSync(configPath, "utf8"));
+          if (fbConfig?.apiKey) {
+            const verifyRes = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${fbConfig.apiKey}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ idToken })
+            });
+            if (!verifyRes.ok) {
+              return res.status(401).json({ message: "Token de autenticação inválido." });
+            }
+            const verifyData: any = await verifyRes.json();
+            const fbAccount = verifyData?.users?.[0];
+            if (!fbAccount || String(fbAccount.email || "").toLowerCase() !== emailLower) {
+              return res.status(401).json({ message: "Credencial Firebase não corresponde ao e-mail informado." });
+            }
+          }
+        } catch (verifyErr) {
+          console.warn("Could not verify Firebase idToken remotely:", verifyErr);
+        }
+      }
+
+      let existingUser = await findUserByEmail(emailLower);
+      if (!existingUser && uid) {
+        existingUser = await getDocument<any>("users", String(uid));
+      }
 
       let userToReturn: any = null;
 
-      if (snapshot.empty) {
-        // Create user document if it doesn't exist
-        // Automatically make first user, michel.lima20000@gmail.com, or admin@minhaassistencia.com as admin
-        const allUsers = await getCollection<any>("users");
-        const isFirstUser = allUsers.length === 0;
-        const isAdminEmail = emailLower === "michel.lima20000@gmail.com" || emailLower === "admin@minhaassistencia.com";
-        const role = (isFirstUser || isAdminEmail) ? "admin" : "employee";
+      if (!existingUser) {
+        const nowIso = new Date().toISOString();
+        const isLegacyMaster = LEGACY_MASTER_EMAILS.has(emailLower);
+        const companyId = isLegacyMaster
+          ? DEFAULT_COMPANY_ID
+          : "comp-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex");
+        const docId = String(uid || ("u-" + Date.now() + "-" + crypto.randomBytes(3).toString("hex")));
+        const displayName = String(name || "").trim() || emailLower.split("@")[0];
+        const storeName = String(companyName || "").trim() || `Assistência de ${displayName}`;
+        const initialStatus = isLegacyMaster ? "ativo" : "pendente";
 
-        userToReturn = {
-          id: uid,
-          name: name || emailLower.split("@")[0],
+        if (!isLegacyMaster) {
+          await setDoc(doc(db, "companies", companyId), convertToFirestore({
+            id: companyId,
+            name: storeName,
+            ownerId: docId,
+            ownerName: displayName,
+            ownerEmail: emailLower,
+            phone: String(phone || "").trim(),
+            plan: "free",
+            status: "pendente",
+            expiresAt: null,
+            maxUsers: 10,
+            maxOrdersPerMonth: 1000,
+            createdAt: nowIso,
+            updatedAt: nowIso
+          }));
+
+          await setDoc(doc(db, "config", getConfigDocId("main", companyId)), convertToFirestore({
+            nextControlNumber: 1,
+            printerConfigured: false,
+            hasBeenCleared: true,
+            companyId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            createdBy: docId
+          }));
+
+          await setDoc(doc(db, "config", getConfigDocId("theme", companyId)), convertToFirestore({
+            mode: "light",
+            primaryColor: "#1E88E5",
+            headerColor: "#1E88E5",
+            headerStyle: "primary",
+            cardContrast: "normal",
+            companyName: storeName,
+            logoUrl: "",
+            showLogoInHeader: true,
+            showLogoAsBackground: true,
+            backgroundLogoOpacity: 0.07,
+            companyId,
+            updatedAt: nowIso
+          }));
+        }
+
+        const newUser = {
+          id: docId,
+          name: displayName,
           email: emailLower,
-          role: role
+          phone: String(phone || "").trim(),
+          role: "admin",
+          status: initialStatus,
+          expiresAt: null,
+          companyId,
+          companyName: isLegacyMaster ? "Minha Assistência.Tech" : storeName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          createdBy: docId
         };
 
-        // Write the document directly to the users collection with uid as document id
-        await setDoc(doc(db, "users", uid), convertToFirestore(userToReturn));
-        console.log(`New Firebase user registered: ${emailLower} with role ${role}`);
+        await setDoc(doc(db, "users", docId), convertToFirestore(newUser));
+        if (!isLegacyMaster) {
+          return res.status(403).json({
+            pendingApproval: true,
+            message: "Conta registrada com sucesso! Aguardando liberação e ativação pelo Administrador Principal após pagamento."
+          });
+        }
+        userToReturn = sanitizeUser(newUser);
       } else {
-        const docSnap = snapshot.docs[0];
-        const existingData = convertFromFirestore(docSnap.data());
-        userToReturn = {
-          id: docSnap.id,
-          name: existingData.name || name || emailLower.split("@")[0],
+        const userCompanyId = resolveUserCompanyId(existingUser);
+        const companyDoc = userCompanyId !== DEFAULT_COMPANY_ID ? await getDocument<any>("companies", userCompanyId) : null;
+        let ownerAdminDoc: any = null;
+        if (existingUser.role !== "admin") {
+          const allUsers = await getCollection<any>("users");
+          if (existingUser.createdBy) {
+            ownerAdminDoc = allUsers.find(u => u.id === existingUser.createdBy && u.role === "admin") || null;
+          } else if (userCompanyId !== DEFAULT_COMPANY_ID) {
+            ownerAdminDoc = allUsers.find(u => resolveUserCompanyId(u) === userCompanyId && u.role === "admin") || null;
+          }
+        }
+        const access = evaluateUserAccess(existingUser, companyDoc, ownerAdminDoc);
+        if (!access.allowed) {
+          const billing = access.expired ? await buildBillingPayload(existingUser, companyDoc, ownerAdminDoc) : undefined;
+          return res.status(403).json({
+            pendingApproval: access.pendingApproval,
+            expired: access.expired,
+            message: access.message,
+            ...(billing ? { billing } : {})
+          });
+        }
+
+        const isLegacyMaster = LEGACY_MASTER_EMAILS.has(emailLower);
+        const effectiveRole = (existingUser.role === "admin" || isLegacyMaster) ? "admin" : "employee";
+        userToReturn = sanitizeUser({
+          ...existingUser,
+          name: existingUser.name || name || emailLower.split("@")[0],
           email: emailLower,
-          role: existingData.role || "employee"
-        };
+          role: effectiveRole,
+          companyId: userCompanyId
+        }, {
+          expiresAt: access.expiresAt ?? null,
+          expiresDate: access.expiresDate ?? null,
+          daysRemaining: access.daysRemaining ?? null
+        });
       }
 
-      res.json({
-        user: userToReturn,
-        token: "fb-session-token-" + uid
+      const token = signSessionToken({
+        id: userToReturn.id,
+        email: userToReturn.email,
+        name: userToReturn.name,
+        role: userToReturn.role,
+        companyId: userToReturn.companyId,
+        isSuperAdmin: isSuperAdminEmail(userToReturn.email)
       });
+
+      res.json({ user: userToReturn, token });
     } catch (error: any) {
       console.error("Firebase login error:", error);
       res.status(500).json({ error: error.message });
     }
   });
 
-  // Auth
+  // Auth Login
   app.post("/api/auth/login", async (req, res) => {
     try {
-      const { email, password } = req.body;
+      const { email, password } = req.body || {};
       const emailLower = String(email || "").trim().toLowerCase();
-      const colRef = collection(db, "users");
+      if (!emailLower || !password) {
+        return res.status(400).json({ message: "Informe e-mail e senha." });
+      }
 
-      const q = query(colRef, where("email", "==", emailLower), limit(1));
-      const snapshot = await getDocs(q);
+      const userData = await findUserByEmail(emailLower);
 
-      if (!snapshot.empty) {
-        const docSnap = snapshot.docs[0];
-        const userData = convertFromFirestore(docSnap.data());
-
-        const isUserAdmin = userData.role === "admin" || emailLower === "michel.lima20000@gmail.com";
-        const passwordMatches = userData.password === password ||
-          (isUserAdmin && (password === "admin" || password === "88122526Mi@#$"));
+      if (userData) {
+        const isLegacyMaster = LEGACY_MASTER_EMAILS.has(emailLower);
+        const passwordMatches = verifyPassword(String(password), userData, emailLower);
 
         if (passwordMatches) {
-          if (userData.status === "inactive" || userData.status === "bloqueado") {
-            return res.status(403).json({ message: "Sua conta está desativada ou bloqueada pelo Administrador Geral." });
+          const effectiveCompanyId = resolveUserCompanyId(userData);
+          const companyDoc = effectiveCompanyId !== DEFAULT_COMPANY_ID ? await getDocument<any>("companies", effectiveCompanyId) : null;
+          let ownerAdminDoc: any = null;
+          if (userData.role !== "admin") {
+            const allUsers = await getCollection<any>("users");
+            if (userData.createdBy) {
+              ownerAdminDoc = allUsers.find(u => u.id === userData.createdBy && u.role === "admin") || null;
+            } else if (effectiveCompanyId !== DEFAULT_COMPANY_ID) {
+              ownerAdminDoc = allUsers.find(u => resolveUserCompanyId(u) === effectiveCompanyId && u.role === "admin") || null;
+            }
           }
-          if (userData.status === "pendente") {
-            return res.status(403).json({ 
-              pendingApproval: true,
-              message: "Conta registrada! Aguardando ativação pelo Administrador Geral." 
+
+          const access = evaluateUserAccess(userData, companyDoc, ownerAdminDoc);
+          if (!access.allowed) {
+            const billing = access.expired ? await buildBillingPayload(userData, companyDoc, ownerAdminDoc) : undefined;
+            return res.status(403).json({
+              pendingApproval: access.pendingApproval,
+              expired: access.expired,
+              message: access.message,
+              ...(billing ? { billing } : {})
             });
           }
-          const { password: _, ...userWithoutPassword } = userData;
-          return res.json({
-            user: { id: docSnap.id, ...userWithoutPassword, role: isUserAdmin ? "admin" : (userData.role || "employee") },
-            token: "session-token-" + docSnap.id
+
+          const effectiveRole: "admin" | "employee" =
+            userData.role === "admin" || isLegacyMaster ? "admin" : "employee";
+          const safeUser = sanitizeUser({
+            ...userData,
+            role: effectiveRole,
+            companyId: effectiveCompanyId
+          }, {
+            expiresAt: access.expiresAt ?? null,
+            expiresDate: access.expiresDate ?? null,
+            daysRemaining: access.daysRemaining ?? null
           });
+          const token = signSessionToken({
+            id: safeUser.id,
+            email: emailLower,
+            name: safeUser.name,
+            role: effectiveRole,
+            companyId: effectiveCompanyId,
+            isSuperAdmin: isSuperAdminEmail(emailLower)
+          });
+          return res.json({ user: safeUser, token });
         }
       }
 
-      // Check fallback default admin
-      if ((emailLower === "admin@minhaassistencia.com" || emailLower === "michel.lima20000@gmail.com") && (password === "admin" || password === "88122526Mi@#$")) {
-        return res.json({
-          user: {
-            id: "u-admin-master",
-            name: "Michel (Administrador)",
-            email: emailLower,
-            role: "admin",
-            status: "active"
-          },
-          token: "session-token-admin-master"
-        });
+      // Check fallback default legacy admin ONLY when no DB record exists
+      if (!userData && LEGACY_MASTER_EMAILS.has(emailLower) && (password === "admin" || password === "88122526Mi@#$")) {
+        const masterUser = {
+          id: "u-admin-master",
+          name: "Michel (Administrador)",
+          email: emailLower,
+          role: "admin" as const,
+          status: "ativo",
+          companyId: DEFAULT_COMPANY_ID,
+          isSuperAdmin: isSuperAdminEmail(emailLower)
+        };
+        const token = signSessionToken(masterUser);
+        return res.json({ user: masterUser, token });
       }
 
       return res.status(401).json({ message: "E-mail ou senha incorretos." });
@@ -469,54 +1177,174 @@ async function startServer() {
     }
   });
 
-  // Dedicated Quick Admin Login
-  app.post("/api/auth/quick-admin", async (req, res) => {
+  // Current Authenticated Session Info
+  app.get("/api/auth/me", requireAuth, async (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  // Account Automatic Billing Info (for logged-in user)
+  app.get("/api/billing/info", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const colRef = collection(db, "users");
-      const qMichel = query(colRef, where("email", "==", "michel.lima20000@gmail.com"), limit(1));
-      let snapshot = await getDocs(qMichel);
-      if (snapshot.empty) {
-        const qAdmin = query(colRef, where("role", "==", "admin"), limit(1));
-        snapshot = await getDocs(qAdmin);
+      const dbUser = await getDocument<any>("users", req.authUser!.id);
+      if (!dbUser) {
+        const cfg = await getSuperAdminBillingConfig();
+        return res.json({ billing: { ...cfg, isExpired: false, daysRemaining: null, amount: cfg.defaultMonthlyAmount } });
       }
-
-      if (!snapshot.empty) {
-        const docSnap = snapshot.docs[0];
-        const userData = convertFromFirestore(docSnap.data());
-        const { password: _, ...userWithoutPassword } = userData;
-        return res.json({
-          user: { id: docSnap.id, ...userWithoutPassword, role: "admin", status: "active" },
-          token: "session-token-" + docSnap.id
-        });
+      const companyId = resolveUserCompanyId(dbUser);
+      const companyDoc = companyId !== DEFAULT_COMPANY_ID ? await getDocument<any>("companies", companyId) : null;
+      let ownerAdminDoc: any = null;
+      if (dbUser.role !== "admin") {
+        const allUsers = await getCollection<any>("users");
+        if (dbUser.createdBy) {
+          ownerAdminDoc = allUsers.find(u => u.id === dbUser.createdBy && u.role === "admin") || null;
+        } else if (companyId !== DEFAULT_COMPANY_ID) {
+          ownerAdminDoc = allUsers.find(u => resolveUserCompanyId(u) === companyId && u.role === "admin") || null;
+        }
       }
-
-      // Fallback: master admin
-      res.json({
-        user: {
-          id: "u-admin-master",
-          name: "Michel (Administrador)",
-          email: "michel.lima20000@gmail.com",
-          role: "admin",
-          status: "active"
-        },
-        token: "session-token-admin-master"
-      });
+      const billing = await buildBillingPayload(dbUser, companyDoc, ownerAdminDoc);
+      res.json({ billing });
     } catch (error: any) {
-      console.error("Quick admin error:", error);
       res.status(500).json({ error: error.message });
     }
   });
 
-  // Dashboard Stats
-  app.get("/api/stats", async (req, res) => {
+  // Customer notifies Super Admin that PIX was paid (supports authenticated session OR expired login credentials)
+  app.post("/api/billing/notify-payment", async (req: AuthenticatedRequest, res) => {
     try {
-      const atendimentos = await getCollection<Atendimento>("atendimentos");
-      const pagamentos = await getCollection<Pagamento>("pagamentos");
-      const despesas = await getCollection<Despesa>("despesas");
-      const vendas = await getCollection<Venda>("vendas");
+      const authUser = await authenticateRequest(req);
+      let targetUser: any = null;
+
+      if (authUser) {
+        targetUser = await getDocument<any>("users", authUser.id);
+      } else {
+        const emailLower = String(req.body?.email || "").trim().toLowerCase();
+        const password = String(req.body?.password || "");
+        if (!emailLower || !password) {
+          return res.status(401).json({ error: "Faça login ou informe e-mail e senha da conta para avisar o pagamento." });
+        }
+        const found = await findUserByEmail(emailLower);
+        if (!found || !verifyPassword(password, found, emailLower)) {
+          return res.status(401).json({ error: "Credenciais inválidas para registrar o aviso de PIX." });
+        }
+        targetUser = found;
+      }
+
+      if (!targetUser) {
+        return res.status(404).json({ error: "Conta não encontrada." });
+      }
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const todayBr = getTodayBrazilDateStr(now);
+      const cfg = await getSuperAdminBillingConfig();
+      const parsedAmount = parseCurrencyInput(req.body?.amount);
+      const effectiveAmount =
+        parsedAmount !== null && parsedAmount > 0
+          ? parsedAmount
+          : resolveAccountMonthlyAmount(targetUser, null, null, cfg.defaultMonthlyAmount);
+      const notes = String(req.body?.notes || "Cliente informou pagamento PIX pelo sistema").trim();
+
+      const notice = {
+        date: nowIso,
+        dateStr: todayBr,
+        amount: effectiveAmount,
+        notes,
+        status: "pending" as const
+      };
+
+      const companyId = resolveUserCompanyId(targetUser);
+      await setDoc(doc(db, "users", targetUser.id), convertToFirestore({
+        ...targetUser,
+        paymentNotice: notice,
+        updatedAt: nowIso
+      }));
+
+      if (companyId !== DEFAULT_COMPANY_ID) {
+        const existingCompany = await getDocument<any>("companies", companyId);
+        if (existingCompany) {
+          await setDoc(doc(db, "companies", companyId), convertToFirestore({
+            ...existingCompany,
+            paymentNotice: notice,
+            updatedAt: nowIso
+          }));
+        }
+      }
+
+      res.json({
+        success: true,
+        paymentNotice: notice,
+        message: "Aviso de pagamento PIX enviado ao Administrador Principal! Aguarde a confirmação."
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // Public OS Tracking Lookup (safe non-PII single OS lookup)
+  app.get("/api/public/track", async (req, res) => {
+    try {
+      const osQuery = String(req.query.os || req.query.control || "").trim();
+      if (!osQuery) {
+        return res.status(400).json({ message: "Informe o número da Ordem de Serviço." });
+      }
+      const all = await getCollection<Atendimento>("atendimentos");
+      const found = all.find(a =>
+        String(a.controlNumber || "").toLowerCase() === osQuery.toLowerCase() ||
+        String(a.id || "") === osQuery
+      );
+      if (!found) {
+        return res.status(404).json({ message: "Ordem de serviço não encontrada." });
+      }
+      return res.json({
+        controlNumber: found.controlNumber,
+        item: found.item,
+        brand: found.brand,
+        model: found.model,
+        defeito: found.defeito || "Avaliação técnica",
+        status: found.status,
+        detailedStatus: (found as any).detailedStatus || "",
+        entryDate: found.entryDate,
+        exitDate: found.exitDate || null,
+        services: (found.services || []).map(s => ({ name: s.name, price: Number(s.price) || 0 })),
+        totalAmount: Number(found.totalAmount) || 0,
+        garantia: (found as any).garantia || ""
+      });
+    } catch (error: any) {
+      return res.status(500).json({ error: error.message });
+    }
+  });
+
+  // Dashboard Stats
+  app.get("/api/stats", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const companyId = req.authUser!.companyId;
+      const isAdmin = req.authUser!.role === "admin";
+
+      const [atendimentos, pagamentos, despesas, vendas] = await Promise.all([
+        getCollectionForCompany<Atendimento>("atendimentos", companyId),
+        getCollectionForCompany<Pagamento>("pagamentos", companyId),
+        getCollectionForCompany<Despesa>("despesas", companyId),
+        getCollectionForCompany<Venda>("vendas", companyId)
+      ]);
       
       const naAssistenciaCount = atendimentos.filter(a => a.status === "na_assistencia").length;
       const entregaCount = atendimentos.filter(a => a.status === "entrega").length;
+
+      if (!isAdmin) {
+        return res.json({
+          naAssistenciaCount,
+          entregaCount,
+          financials: {
+            cash: 0,
+            card: 0,
+            pending: 0,
+            expenses: 0,
+            totalCollected: 0,
+            directSalesTotal: 0,
+            serviceOrdersTotal: 0
+          }
+        });
+      }
 
       // Get target date with local offset (defaults to 180 min / UTC-3 for Brazil if not specified)
       const offsetQuery = req.query.offset !== undefined && req.query.offset !== null && req.query.offset !== ""
@@ -530,7 +1358,6 @@ async function startServer() {
       const getLocalDateStr = (isoString: string) => {
         if (!isoString) return "";
         const str = String(isoString).trim();
-        // If already pure YYYY-MM-DD string, return as is
         if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
           return str;
         }
@@ -546,12 +1373,10 @@ async function startServer() {
         return local === todayStr;
       };
 
-      // Set of estornada sales to exclude from financial collection
       const estornadaVendaIds = new Set(
         vendas.filter(v => v.status === "estornada").map(v => v.id)
       );
 
-      // Financial calculations
       let cash = 0;
       let card = 0;
       let totalCollected = 0;
@@ -563,7 +1388,6 @@ async function startServer() {
         return true;
       });
 
-      // Deduplicate today payments by atendimentoId to prevent double-counting accidental duplicates
       const seenOrderIds = new Set<string>();
       const uniqueTodayPayments: Pagamento[] = [];
       todayPagamentos.forEach(p => {
@@ -587,7 +1411,7 @@ async function startServer() {
         } else if (p.method === "cash") {
           cash += amt;
         } else {
-          card += amt; // Debit/Credit/Pix grouped into Card/Digital
+          card += amt;
         }
         totalCollected += amt;
 
@@ -625,20 +1449,22 @@ async function startServer() {
   });
 
   // Clientes REST
-  app.get("/api/clientes", async (req, res) => {
+  app.get("/api/clientes", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Cliente>("clientes");
+      const list = await getCollectionForCompany<Cliente>("clientes", req.authUser!.companyId);
       res.json(list);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/clientes", async (req, res) => {
+  app.post("/api/clientes", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "c-" + Date.now();
-      const newCliente = {
+      const id = "c-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newCliente: any = {
         id,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         name: req.body.name || "",
         email: req.body.email || "",
         phone: req.body.phone || "",
@@ -654,24 +1480,31 @@ async function startServer() {
     }
   });
 
-  app.get("/api/clientes/:id", async (req, res) => {
+  app.get("/api/clientes/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const item = await getDocument<Cliente>("clientes", req.params.id);
       if (!item) return res.status(404).json({ error: "Cliente não encontrado" });
+      if (!belongsToCompany(item, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       res.json(item);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.put("/api/clientes/:id", async (req, res) => {
+  app.put("/api/clientes/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const existing = await getDocument<Cliente>("clientes", id);
       if (!existing) return res.status(404).json({ message: "Cliente não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       
       const updated = {
         ...existing,
+        companyId: resolveEffectiveCompanyId(existing),
         name: req.body.name ?? existing.name,
         email: req.body.email ?? existing.email,
         phone: req.body.phone ?? existing.phone,
@@ -687,8 +1520,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/clientes/:id", async (req, res) => {
+  app.delete("/api/clientes/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Cliente>("clientes", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Cliente não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("clientes", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -697,28 +1535,32 @@ async function startServer() {
   });
 
   // Atendimentos REST
-  app.get("/api/atendimentos", async (req, res) => {
+  app.get("/api/atendimentos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Atendimento>("atendimentos");
+      const list = await getCollectionForCompany<Atendimento>("atendimentos", req.authUser!.companyId);
       res.json(list);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.get("/api/atendimentos/:id", async (req, res) => {
+  app.get("/api/atendimentos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const item = await getDocument<Atendimento>("atendimentos", req.params.id);
       if (!item) return res.status(404).json({ error: "Atendimento não encontrado" });
+      if (!belongsToCompany(item, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       res.json(item);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/atendimentos", async (req, res) => {
+  app.post("/api/atendimentos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const configRef = doc(db, "config", "main");
+      const companyId = req.authUser!.companyId;
+      const configRef = doc(db, "config", getConfigDocId("main", companyId));
       let nextNum = 1;
 
       await runTransaction(db, async (transaction) => {
@@ -727,9 +1569,10 @@ async function startServer() {
           transaction.set(configRef, convertToFirestore({
             nextControlNumber: 2,
             printerConfigured: false,
+            companyId,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
-            createdBy: "system"
+            createdBy: req.authUser!.id
           }));
           nextNum = 1;
         } else {
@@ -742,12 +1585,17 @@ async function startServer() {
       });
 
       const controlNumber = `OS-${String(nextNum).padStart(4, "0")}`;
-      const id = "a-" + Date.now();
-      
-      const newAtendimento: Atendimento = {
+      const id = "a-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const ficarNaAssistencia = req.body.ficarNaAssistencia !== undefined ? req.body.ficarNaAssistencia : true;
+      const tipoDocumento = req.body.tipoDocumento || (ficarNaAssistencia ? "os" : "orcamento");
+
+      const newAtendimento: any = {
         id,
+        companyId,
+        createdBy: req.authUser!.id,
         controlNumber,
         status: "na_assistencia",
+        detailedStatus: ficarNaAssistencia ? "Aguardando Análise" : "Orçamento (Aparelho com o cliente)",
         clienteId: req.body.clienteId,
         item: req.body.item || "Celular",
         brand: req.body.brand || "",
@@ -760,7 +1608,17 @@ async function startServer() {
         services: req.body.services || [],
         products: req.body.products || [],
         entryDate: new Date().toISOString(),
-        totalAmount: req.body.totalAmount || 0
+        totalAmount: req.body.totalAmount || 0,
+        tipoDocumento,
+        ficarNaAssistencia,
+        storageGb: req.body.storageGb || "",
+        senhaDesbloqueio: req.body.senhaDesbloqueio || "",
+        padraoDesbloqueio: req.body.padraoDesbloqueio || "",
+        checklist: req.body.checklist || {},
+        avarias: req.body.avarias || {},
+        assinaturaCliente: req.body.assinaturaCliente || "",
+        termoAceito: req.body.termoAceito !== undefined ? req.body.termoAceito : true,
+        garantia: req.body.garantia || "Garantia de 90 dias (3 meses)"
       };
 
       await setDocument("atendimentos", id, newAtendimento);
@@ -771,21 +1629,25 @@ async function startServer() {
     }
   });
 
-  app.put("/api/atendimentos/:id", async (req, res) => {
+  app.put("/api/atendimentos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const existing = await getDocument<Atendimento>("atendimentos", id);
       if (!existing) return res.status(404).json({ message: "Atendimento não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
 
       const updated: Atendimento = {
         ...existing,
-        ...req.body
+        ...req.body,
+        id,
+        companyId: resolveEffectiveCompanyId(existing)
       };
       await setDocument("atendimentos", id, updated);
 
-      // If status changed to finalizado or delivered, schedule post-sale feedback
       if (updated.status === "finalizado" || updated.detailedStatus === "Pronto para entrega" || updated.detailedStatus === "Entregue / Finalizado") {
-        await scheduleFeedbackForAtendimento(updated);
+        await scheduleFeedbackForAtendimento(updated, resolveEffectiveCompanyId(existing));
       }
 
       res.json(updated);
@@ -794,8 +1656,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/atendimentos/:id", async (req, res) => {
+  app.delete("/api/atendimentos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Atendimento>("atendimentos", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Atendimento não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("atendimentos", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -804,28 +1671,29 @@ async function startServer() {
   });
 
   // Servicos REST
-  app.get("/api/servicos", async (req, res) => {
+  app.get("/api/servicos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Servico>("servicos");
-      res.json(list.sort((a, b) => a.position - b.position));
+      const list = await getCollectionForCompany<Servico>("servicos", req.authUser!.companyId);
+      res.json(list.sort((a, b) => (a.position || 0) - (b.position || 0)));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/servicos", async (req, res) => {
+  app.post("/api/servicos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "s-" + Date.now();
-      const colRef = collection(db, "servicos");
-      const snapshot = await getDocs(colRef);
-      const servicesCount = snapshot.size;
+      const companyId = req.authUser!.companyId;
+      const id = "s-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const currentList = await getCollectionForCompany<Servico>("servicos", companyId);
       
-      const newService: Servico = {
+      const newService: any = {
         id,
+        companyId,
+        createdBy: req.authUser!.id,
         name: req.body.name,
         description: req.body.description || "",
         price: Number(req.body.price) || 0,
-        position: Number(req.body.position) || servicesCount + 1,
+        position: Number(req.body.position) || currentList.length + 1,
         isPriceCustom: !!req.body.isPriceCustom
       };
       await setDocument("servicos", id, newService);
@@ -835,24 +1703,31 @@ async function startServer() {
     }
   });
 
-  app.get("/api/servicos/:id", async (req, res) => {
+  app.get("/api/servicos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const item = await getDocument<Servico>("servicos", req.params.id);
       if (!item) return res.status(404).json({ error: "Serviço não encontrado" });
+      if (!belongsToCompany(item, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       res.json(item);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.put("/api/servicos/:id", async (req, res) => {
+  app.put("/api/servicos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const existing = await getDocument<Servico>("servicos", id);
       if (!existing) return res.status(404).json({ error: "Not found" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       
       const updated = {
         ...existing,
+        companyId: resolveEffectiveCompanyId(existing),
         name: req.body.name ?? existing.name,
         description: req.body.description ?? existing.description,
         price: req.body.price !== undefined ? Number(req.body.price) : existing.price,
@@ -866,8 +1741,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/servicos/:id", async (req, res) => {
+  app.delete("/api/servicos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Servico>("servicos", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Serviço não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("servicos", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -876,34 +1756,38 @@ async function startServer() {
   });
 
   // Produtos REST
-  app.get("/api/produtos", async (req, res) => {
+  app.get("/api/produtos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Produto>("produtos");
-      res.json(list.sort((a, b) => a.position - b.position));
+      const list = await getCollectionForCompany<Produto>("produtos", req.authUser!.companyId);
+      res.json(list.sort((a, b) => (a.position || 0) - (b.position || 0)));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.get("/api/produtos/:id", async (req, res) => {
+  app.get("/api/produtos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const item = await getDocument<Produto>("produtos", req.params.id);
       if (!item) return res.status(404).json({ error: "Produto não encontrado" });
+      if (!belongsToCompany(item, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       res.json(item);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/produtos", async (req, res) => {
+  app.post("/api/produtos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "p-" + Date.now();
-      const colRef = collection(db, "produtos");
-      const snapshot = await getDocs(colRef);
-      const count = snapshot.size;
+      const companyId = req.authUser!.companyId;
+      const id = "p-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const currentList = await getCollectionForCompany<Produto>("produtos", companyId);
       
-      const newProduct: Produto = {
+      const newProduct: any = {
         id,
+        companyId,
+        createdBy: req.authUser!.id,
         name: req.body.name,
         description: req.body.description || "",
         price: Number(req.body.price) || 0,
@@ -911,8 +1795,13 @@ async function startServer() {
         stock: Number(req.body.stock) || 0,
         minStockAlert: Number(req.body.minStockAlert) || 0,
         barcode: req.body.barcode || "",
-        position: Number(req.body.position) || count + 1,
-        imageUrl: req.body.imageUrl || ""
+        position: Number(req.body.position) || currentList.length + 1,
+        imageUrl: req.body.imageUrl || "",
+        warranty: req.body.warranty || "",
+        autoRestock: !!req.body.autoRestock,
+        targetStock: req.body.targetStock ? Number(req.body.targetStock) : undefined,
+        supplier: req.body.supplier || "",
+        supplierPhone: req.body.supplierPhone || ""
       };
       await setDocument("produtos", id, newProduct);
       res.status(201).json(newProduct);
@@ -921,14 +1810,18 @@ async function startServer() {
     }
   });
 
-  app.put("/api/produtos/:id", async (req, res) => {
+  app.put("/api/produtos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const existing = await getDocument<Produto>("produtos", id);
       if (!existing) return res.status(404).json({ error: "Not found" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       
       const updated = {
         ...existing,
+        companyId: resolveEffectiveCompanyId(existing),
         name: req.body.name ?? existing.name,
         description: req.body.description ?? existing.description,
         price: req.body.price !== undefined ? Number(req.body.price) : existing.price,
@@ -937,7 +1830,12 @@ async function startServer() {
         minStockAlert: req.body.minStockAlert !== undefined ? Number(req.body.minStockAlert) : existing.minStockAlert,
         barcode: req.body.barcode ?? existing.barcode,
         position: req.body.position !== undefined ? Number(req.body.position) : existing.position,
-        imageUrl: req.body.imageUrl !== undefined ? req.body.imageUrl : existing.imageUrl
+        imageUrl: req.body.imageUrl !== undefined ? req.body.imageUrl : existing.imageUrl,
+        warranty: req.body.warranty !== undefined ? req.body.warranty : (existing as any).warranty,
+        autoRestock: req.body.autoRestock !== undefined ? !!req.body.autoRestock : (existing as any).autoRestock,
+        targetStock: req.body.targetStock !== undefined ? req.body.targetStock : (existing as any).targetStock,
+        supplier: req.body.supplier !== undefined ? req.body.supplier : (existing as any).supplier,
+        supplierPhone: req.body.supplierPhone !== undefined ? req.body.supplierPhone : (existing as any).supplierPhone
       };
       await setDocument("produtos", id, updated);
       res.json(updated);
@@ -946,8 +1844,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/produtos/:id", async (req, res) => {
+  app.delete("/api/produtos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Produto>("produtos", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Produto não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("produtos", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -956,9 +1859,9 @@ async function startServer() {
   });
 
   // Despesas REST
-  app.get("/api/despesas", async (req, res) => {
+  app.get("/api/despesas", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Despesa>("despesas");
+      const list = await getCollectionForCompany<Despesa>("despesas", req.authUser!.companyId);
       list.sort((a, b) => {
         const dateA = a.date ? new Date(a.date).getTime() : 0;
         const dateB = b.date ? new Date(b.date).getTime() : 0;
@@ -970,11 +1873,13 @@ async function startServer() {
     }
   });
 
-  app.post("/api/despesas", async (req, res) => {
+  app.post("/api/despesas", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "des-" + Date.now();
-      const newDespesa: Despesa = {
+      const id = "des-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newDespesa: any = {
         id,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         description: String(req.body.description || "Despesa").trim(),
         amount: Number(req.body.amount) || 0,
         date: req.body.date || new Date().toISOString().substring(0, 10)
@@ -986,8 +1891,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/despesas/:id", async (req, res) => {
+  app.delete("/api/despesas/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Despesa>("despesas", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Despesa não encontrada" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("despesas", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -996,20 +1906,22 @@ async function startServer() {
   });
 
   // Convenios REST
-  app.get("/api/convenios", async (req, res) => {
+  app.get("/api/convenios", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Convenio>("convenios");
+      const list = await getCollectionForCompany<Convenio>("convenios", req.authUser!.companyId);
       res.json(list);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/convenios", async (req, res) => {
+  app.post("/api/convenios", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "cov-" + Date.now();
-      const newConvenio: Convenio = {
+      const id = "cov-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newConvenio: any = {
         id,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         name: req.body.name,
         discountPercent: Number(req.body.discountPercent) || 0
       };
@@ -1020,8 +1932,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/convenios/:id", async (req, res) => {
+  app.delete("/api/convenios/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Convenio>("convenios", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Convênio não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("convenios", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -1030,20 +1947,22 @@ async function startServer() {
   });
 
   // Agendamentos REST
-  app.get("/api/agendamentos", async (req, res) => {
+  app.get("/api/agendamentos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Agendamento>("agendamentos");
+      const list = await getCollectionForCompany<Agendamento>("agendamentos", req.authUser!.companyId);
       res.json(list);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/agendamentos", async (req, res) => {
+  app.post("/api/agendamentos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "ag-" + Date.now();
-      const newAg: Agendamento = {
+      const id = "ag-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newAg: any = {
         id,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         clienteId: req.body.clienteId,
         date: req.body.date,
         time: req.body.time,
@@ -1057,8 +1976,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/agendamentos/:id", async (req, res) => {
+  app.delete("/api/agendamentos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Agendamento>("agendamentos", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Agendamento não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("agendamentos", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -1067,9 +1991,9 @@ async function startServer() {
   });
 
   // Checklists REST
-  app.get("/api/checklists", async (req, res) => {
+  app.get("/api/checklists", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Checklist>("checklists");
+      const list = await getCollectionForCompany<Checklist>("checklists", req.authUser!.companyId);
       list.sort((a, b) => {
         const tA = new Date(a.createdAt || a.dataEntrada || 0).getTime();
         const tB = new Date(b.createdAt || b.dataEntrada || 0).getTime();
@@ -1081,26 +2005,31 @@ async function startServer() {
     }
   });
 
-  app.get("/api/checklists/:id", async (req, res) => {
+  app.get("/api/checklists/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const item = await getDocument<Checklist>("checklists", req.params.id);
       if (!item) return res.status(404).json({ message: "Checklist não encontrado" });
+      if (!belongsToCompany(item, req.authUser!.companyId)) {
+        return res.status(403).json({ message: "Acesso negado." });
+      }
       res.json(item);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/checklists", async (req, res) => {
+  app.post("/api/checklists", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const existing = await getCollection<Checklist>("checklists");
+      const companyId = req.authUser!.companyId;
+      const existing = await getCollectionForCompany<Checklist>("checklists", companyId);
       const nextNum = existing.length + 1;
       const numeroDoc = req.body.numeroDoc || `CK-${String(nextNum).padStart(4, "0")}`;
-      const id = req.body.id || ("chk-" + Date.now());
+      const id = req.body.id || ("chk-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex"));
 
-      const newChecklist: Checklist = {
+      const newChecklist: any = {
         id,
-        companyId: req.body.companyId,
+        companyId,
+        createdBy: req.authUser!.id,
         docType: req.body.docType || "ordem_servico",
         numeroDoc,
         clienteId: req.body.clienteId || "",
@@ -1136,16 +2065,20 @@ async function startServer() {
     }
   });
 
-  app.put("/api/checklists/:id", async (req, res) => {
+  app.put("/api/checklists/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const current = await getDocument<Checklist>("checklists", id);
       if (!current) return res.status(404).json({ message: "Checklist não encontrado" });
+      if (!belongsToCompany(current, req.authUser!.companyId)) {
+        return res.status(403).json({ message: "Acesso negado." });
+      }
 
       const updatedChecklist: Checklist = {
         ...current,
         ...req.body,
         id,
+        companyId: resolveEffectiveCompanyId(current),
         updatedAt: new Date().toISOString()
       };
 
@@ -1156,8 +2089,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/checklists/:id", async (req, res) => {
+  app.delete("/api/checklists/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Checklist>("checklists", req.params.id);
+      if (!existing) return res.status(404).json({ message: "Checklist não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ message: "Acesso negado." });
+      }
       await deleteDocument("checklists", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -1166,20 +2104,22 @@ async function startServer() {
   });
 
   // Marcas REST
-  app.get("/api/marcas", async (req, res) => {
+  app.get("/api/marcas", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Marca>("marcas");
+      const list = await getCollectionForCompany<Marca>("marcas", req.authUser!.companyId);
       res.json(list);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/marcas", async (req, res) => {
+  app.post("/api/marcas", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "m-" + Date.now();
-      const newMarca: Marca = {
+      const id = "m-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newMarca: any = {
         id,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         name: req.body.name
       };
       await setDocument("marcas", id, newMarca);
@@ -1189,8 +2129,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/marcas/:id", async (req, res) => {
+  app.delete("/api/marcas/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Marca>("marcas", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Marca não encontrada" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("marcas", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -1199,20 +2144,22 @@ async function startServer() {
   });
 
   // Itens REST
-  app.get("/api/itens", async (req, res) => {
+  app.get("/api/itens", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Item>("itens");
+      const list = await getCollectionForCompany<Item>("itens", req.authUser!.companyId);
       res.json(list);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/itens", async (req, res) => {
+  app.post("/api/itens", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "i-" + Date.now();
-      const newItem: Item = {
+      const id = "i-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newItem: any = {
         id,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         name: req.body.name
       };
       await setDocument("itens", id, newItem);
@@ -1222,8 +2169,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/itens/:id", async (req, res) => {
+  app.delete("/api/itens/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Item>("itens", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Item não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("itens", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -1231,64 +2183,135 @@ async function startServer() {
     }
   });
 
-  // Funcionários (Users REST for admin management)
-  app.get("/api/users", async (req, res) => {
+  // Funcionários & Administradores da Loja (scoped strictly to current store; hides Super Admin from store admins)
+  app.get("/api/users", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<User>("users");
-      res.json(list);
+      const companyId = req.authUser!.companyId;
+      const currentAdminId = req.authUser!.id;
+      const requesterIsSuperAdmin = isSuperAdminEmail(req.authUser!.email);
+      const allUsers = await getCollection<User>("users");
+      const list = allUsers.filter(u => {
+        if (resolveUserCompanyId(u) !== companyId) return false;
+        const targetEmail = String(u.email || "").trim().toLowerCase();
+        if (requesterIsSuperAdmin) {
+          // Super Admin manages other store/co-admin accounts in ADMIN SUPREMO
+          return u.id === currentAdminId || u.role !== "admin";
+        }
+        // Regular store admins see co-admins & employees of their own store, NEVER Super Admin / legacy master
+        if (isSuperAdminEmail(targetEmail) || LEGACY_MASTER_EMAILS.has(targetEmail) || u.id === "u-1") {
+          return u.id === currentAdminId;
+        }
+        return true;
+      });
+      res.json(list.map(u => sanitizeUser(u)));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/users", async (req, res) => {
+  app.post("/api/users", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
-      const id = "u-" + Date.now();
-      const newUser: User = {
+      const companyId = req.authUser!.companyId;
+      const cleanName = String(req.body.name || "").trim();
+      const emailLower = String(req.body.email || "").trim().toLowerCase();
+      const rawPassword = String(req.body.password || "");
+
+      if (!cleanName || !emailLower || !emailLower.includes("@")) {
+        return res.status(400).json({ error: "Nome e e-mail válido são obrigatórios." });
+      }
+      if (rawPassword.length < 4) {
+        return res.status(400).json({ error: "A senha do funcionário deve ter pelo menos 4 caracteres." });
+      }
+
+      const existing = await findUserByEmail(emailLower);
+      if (existing || LEGACY_MASTER_EMAILS.has(emailLower)) {
+        return res.status(409).json({ error: "Já existe uma conta cadastrada com este e-mail." });
+      }
+
+      const id = "u-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newUser: any = {
         id,
-        name: req.body.name,
-        email: req.body.email,
-        password: req.body.password || "123456",
-        role: req.body.role || "employee"
+        companyId,
+        createdBy: req.authUser!.id,
+        name: cleanName,
+        email: emailLower,
+        passwordHash: hashPassword(rawPassword),
+        role: "employee",
+        status: "ativo"
       };
       await setDocument("users", id, newUser);
-      res.status(201).json(newUser);
+      res.status(201).json(sanitizeUser(newUser));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.put("/api/users/:id", async (req, res) => {
+  app.put("/api/users/:id", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
-      const existing = await getDocument<User>("users", id);
-      if (!existing) return res.status(404).json({ error: "Not found" });
-      
-      const updated = {
-        ...existing,
-        name: req.body.name ?? existing.name,
-        email: req.body.email ?? existing.email,
-        role: req.body.role ?? existing.role
-      };
-      if (req.body.password) {
-        updated.password = req.body.password;
+      const existing = await getDocument<any>("users", id);
+      if (!existing) return res.status(404).json({ error: "Usuário não encontrado." });
+      const targetCompanyId = resolveUserCompanyId(existing);
+      if (targetCompanyId !== req.authUser!.companyId) {
+        return res.status(403).json({ error: "Acesso negado." });
       }
-      await setDocument("users", id, updated);
-      res.json(updated);
+      const existingEmailLower = String(existing.email || "").trim().toLowerCase();
+      if (
+        existing.id !== req.authUser!.id &&
+        (isSuperAdminEmail(existingEmailLower) || LEGACY_MASTER_EMAILS.has(existingEmailLower) || existing.id === "u-1")
+      ) {
+        return res.status(403).json({ error: "Não é permitido alterar a conta do Administrador Supremo." });
+      }
+
+      const nextEmail = req.body.email ? String(req.body.email).trim().toLowerCase() : existing.email;
+      if (nextEmail !== String(existing.email || "").toLowerCase()) {
+        const collision = await findUserByEmail(nextEmail);
+        if (collision && collision.id !== id) {
+          return res.status(409).json({ error: "Este e-mail já está em uso por outra conta." });
+        }
+      }
+
+      const updated: any = {
+        ...existing,
+        companyId: targetCompanyId,
+        name: req.body.name ? String(req.body.name).trim() : existing.name,
+        email: nextEmail,
+        role: existing.id === req.authUser!.id || existing.role === "admin"
+          ? "admin"
+          : (req.body.role === "employee" ? "employee" : existing.role)
+      };
+
+      if (req.body.password && String(req.body.password).length > 0) {
+        if (String(req.body.password).length < 4) {
+          return res.status(400).json({ error: "A nova senha deve ter pelo menos 4 caracteres." });
+        }
+        updated.passwordHash = hashPassword(String(req.body.password));
+        delete updated.password;
+      }
+
+      await setDoc(doc(db, "users", id), convertToFirestore({ ...updated, updatedAt: Timestamp.now() }));
+      res.json(sanitizeUser({ ...updated, id }));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.delete("/api/users/:id", async (req, res) => {
+  app.delete("/api/users/:id", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       if (id === "u-1") {
         return res.status(400).json({ error: "O Administrador padrão não pode ser excluído!" });
       }
+      if (id === req.authUser!.id) {
+        return res.status(400).json({ error: "Você não pode excluir sua própria conta enquanto estiver conectado." });
+      }
       const existing = await getDocument<User>("users", id);
-      if (existing && existing.email?.toLowerCase() === "michel.lima20000@gmail.com") {
-        return res.status(400).json({ error: "A conta do Administrador principal não pode ser excluída!" });
+      if (!existing) return res.status(404).json({ error: "Usuário não encontrado." });
+      if (resolveUserCompanyId(existing) !== req.authUser!.companyId) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
+      if (existing.role === "admin" || (existing.email && LEGACY_MASTER_EMAILS.has(existing.email.toLowerCase()))) {
+        return res.status(403).json({ error: "Não é permitido excluir contas de administrador!" });
       }
       await deleteDocument("users", id);
       res.json({ success: true, id });
@@ -1297,10 +2320,10 @@ async function startServer() {
     }
   });
 
-  // Helper to schedule feedback for an atendimento
-  async function scheduleFeedbackForAtendimento(at: Atendimento): Promise<any | null> {
+  // Helper to schedule feedback for an atendimento (scoped by companyId)
+  async function scheduleFeedbackForAtendimento(at: Atendimento, companyId: string = resolveEffectiveCompanyId(at)): Promise<any | null> {
     try {
-      let config = await getDocument<any>("config", "feedback");
+      let config = await getDocument<any>("config", getConfigDocId("feedback", companyId));
       if (!config) {
         config = {
           enabled: true,
@@ -1311,27 +2334,25 @@ async function startServer() {
         };
       }
 
-      // Check if feedback already exists for this atendimento
-      const allFeedbacks = await getCollection<any>("feedbacks");
+      const allFeedbacks = await getCollectionForCompany<any>("feedbacks", companyId);
       const existing = allFeedbacks.find(fb => fb.atendimentoId === at.id);
       if (existing) {
         return existing;
       }
 
-      // Find client info cleanly
       let clientName = "Cliente";
       let clientPhone = "";
       if (at.clienteId) {
         const client = await getDocument<Cliente>("clientes", at.clienteId);
-        if (client) {
+        if (client && belongsToCompany(client, companyId)) {
           clientName = client.name || clientName;
           clientPhone = client.phone || clientPhone;
         }
       }
       if (!clientPhone) {
-        const allClients = await getCollection<Cliente>("clientes");
+        const allClients = await getCollectionForCompany<Cliente>("clientes", companyId);
         const cleanTarget = String(at.clienteId || "").trim().toLowerCase();
-        const found = allClients.find(c => 
+        const found = allClients.find(c =>
           (c.id && String(c.id).trim().toLowerCase() === cleanTarget) ||
           (c.name && cleanTarget && String(c.name).trim().toLowerCase() === cleanTarget)
         );
@@ -1359,6 +2380,7 @@ async function startServer() {
       const fbId = "fb-" + Date.now() + "-" + Math.random().toString(36).substring(2, 6);
       const newFeedback = {
         id: fbId,
+        companyId,
         clienteId: at.clienteId || "",
         clienteName: clientName,
         clientePhone: clientPhone,
@@ -1381,24 +2403,24 @@ async function startServer() {
     }
   }
 
-  // Helper to schedule feedback for a direct sale
-  async function scheduleFeedbackForVenda(v: Venda): Promise<any | null> {
+  // Helper to schedule feedback for a direct sale (scoped by companyId)
+  async function scheduleFeedbackForVenda(v: Venda, companyId: string = resolveEffectiveCompanyId(v)): Promise<any | null> {
     try {
       if (!v.clienteName || v.clienteName === "Consumidor Final") return null;
-      let config = await getDocument<any>("config", "feedback");
+      let config = await getDocument<any>("config", getConfigDocId("feedback", companyId));
       if (!config || config.enabled === false) return null;
 
-      const allFeedbacks = await getCollection<any>("feedbacks");
+      const allFeedbacks = await getCollectionForCompany<any>("feedbacks", companyId);
       const existing = allFeedbacks.find(fb => fb.vendaId === v.id);
       if (existing) return existing;
 
       let clientPhone = "";
       if (v.clienteId) {
         const client = await getDocument<Cliente>("clientes", v.clienteId);
-        if (client) clientPhone = client.phone || "";
+        if (client && belongsToCompany(client, companyId)) clientPhone = client.phone || "";
       }
       if (!clientPhone && v.clienteName) {
-        const allClients = await getCollection<Cliente>("clientes");
+        const allClients = await getCollectionForCompany<Cliente>("clientes", companyId);
         const found = allClients.find(c => c.name?.toLowerCase() === v.clienteName?.toLowerCase());
         if (found) clientPhone = found.phone || "";
       }
@@ -1413,6 +2435,7 @@ async function startServer() {
       const fbId = "fb-venda-" + Date.now() + "-" + Math.random().toString(36).substring(2, 6);
       const newFeedback = {
         id: fbId,
+        companyId,
         clienteId: v.clienteId || "",
         clienteName: v.clienteName,
         clientePhone: clientPhone,
@@ -1436,21 +2459,22 @@ async function startServer() {
   }
 
   // Payments & Exit finalization
-  app.post("/api/pagamentos", async (req, res) => {
+  app.post("/api/pagamentos", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const { atendimentoId, totalAmount, receivedAmount, change, method, splitPayments, notesFin } = req.body;
 
       const at = await getDocument<Atendimento>("atendimentos", atendimentoId);
       if (!at) {
         return res.status(404).json({ message: "Atendimento não encontrado." });
       }
+      if (!belongsToCompany(at, companyId)) {
+        return res.status(403).json({ message: "Acesso negado." });
+      }
 
-      // Check if a payment for this atendimento already exists
-      const allPagamentos = await getCollection<Pagamento>("pagamentos");
+      const allPagamentos = await getCollectionForCompany<Pagamento>("pagamentos", companyId);
       const existingPay = allPagamentos.find(p => p.atendimentoId === atendimentoId);
       if (existingPay) {
-        console.warn(`Payment already exists for atendimento ${atendimentoId}: ${existingPay.id}`);
-        // Ensure atendimento is finalized
         if (at.status !== "finalizado" || !at.paymentId) {
           at.status = "finalizado";
           at.exitDate = at.exitDate || existingPay.date || new Date().toISOString();
@@ -1461,9 +2485,11 @@ async function startServer() {
         return res.status(200).json({ payment: existingPay, atendimento: at });
       }
 
-      const payId = "pay-" + Date.now();
-      const newPayment: Pagamento = {
+      const payId = "pay-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newPayment: any = {
         id: payId,
+        companyId,
+        createdBy: req.authUser!.id,
         atendimentoId,
         totalAmount,
         receivedAmount,
@@ -1473,28 +2499,24 @@ async function startServer() {
         date: new Date().toISOString()
       };
 
-      // Store payment
       await setDocument("pagamentos", payId, newPayment);
 
-      // Update Atendimento status
       at.status = "finalizado";
       at.exitDate = new Date().toISOString();
       at.paymentId = payId;
       at.notesFin = notesFin || "";
       await setDocument("atendimentos", at.id, at);
 
-      // Deduct inventory stock for products used
       const products = at.products || [];
       for (const atProd of products) {
         const p = await getDocument<Produto>("produtos", atProd.productId);
-        if (p) {
+        if (p && belongsToCompany(p, companyId)) {
           p.stock = Math.max(0, p.stock - atProd.quantity);
           await setDocument("produtos", p.id, p);
         }
       }
 
-      // Schedule Feedback Automation
-      await scheduleFeedbackForAtendimento(at);
+      await scheduleFeedbackForAtendimento(at, companyId);
 
       res.status(201).json({ payment: newPayment, atendimento: at });
     } catch (error: any) {
@@ -1503,8 +2525,13 @@ async function startServer() {
     }
   });
 
-  app.delete("/api/pagamentos/:id", async (req, res) => {
+  app.delete("/api/pagamentos/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<Pagamento>("pagamentos", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Pagamento não encontrado" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("pagamentos", req.params.id);
       res.json({ success: true, id: req.params.id });
     } catch (error: any) {
@@ -1513,9 +2540,10 @@ async function startServer() {
   });
 
   // Get Feedback config
-  app.get("/api/config/feedback", async (req, res) => {
+  app.get("/api/config/feedback", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      let config = await getDocument<any>("config", "feedback");
+      const companyId = req.authUser!.companyId;
+      let config = await getDocument<any>("config", getConfigDocId("feedback", companyId));
       if (!config) {
         config = {
           enabled: true,
@@ -1540,9 +2568,11 @@ async function startServer() {
   });
 
   // Save Feedback config
-  app.post("/api/config/feedback", async (req, res) => {
+  app.post("/api/config/feedback", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const config = {
+        companyId,
         enabled: req.body.enabled !== undefined ? !!req.body.enabled : true,
         delayHours: Number(req.body.delayHours) >= 0 ? Number(req.body.delayHours) : 3,
         messageTemplate: req.body.messageTemplate || "",
@@ -1550,25 +2580,47 @@ async function startServer() {
         entryMessageTemplate: req.body.entryMessageTemplate || "Olá, {cliente}! Recebemos o seu aparelho ({aparelho} {marca} {modelo}) em nossa assistência técnica sob a OS número {numero_os}.\n\nVocê pode acompanhar o andamento do serviço diretamente conosco. Obrigado pela preferência!",
         googleReviewUrl: req.body.googleReviewUrl || ""
       };
-      await setDocument("config", "feedback", config);
+      await setDocument("config", getConfigDocId("feedback", companyId), config);
       res.json(config);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  // Get Theme config
-  app.get("/api/config/theme", async (req, res) => {
+  // Get Theme config (returns generic default when unauthenticated, tenant-scoped when authenticated)
+  app.get("/api/config/theme", async (req: AuthenticatedRequest, res) => {
     try {
-      let config = await getDocument<any>("config", "theme");
-      if (!config) {
-        config = {
+      const authUser = await authenticateRequest(req);
+      if (!authUser) {
+        return res.json({
           mode: "light",
           primaryColor: "#1E88E5",
           headerColor: "#1E88E5",
           headerStyle: "primary",
           cardContrast: "normal",
           companyName: "Minha Assistência.Tech",
+          logoUrl: "",
+          showLogoInHeader: true,
+          showLogoAsBackground: true,
+          backgroundLogoOpacity: 0.07
+        });
+      }
+
+      const companyId = authUser.companyId;
+      let config = await getDocument<any>("config", getConfigDocId("theme", companyId));
+      if (!config) {
+        let fallbackName = "Minha Assistência.Tech";
+        if (companyId !== DEFAULT_COMPANY_ID) {
+          const companyDoc = await getDocument<any>("companies", companyId);
+          if (companyDoc?.name) fallbackName = companyDoc.name;
+        }
+        config = {
+          mode: "light",
+          primaryColor: "#1E88E5",
+          headerColor: "#1E88E5",
+          headerStyle: "primary",
+          cardContrast: "normal",
+          companyName: fallbackName,
           logoUrl: "",
           showLogoInHeader: true,
           showLogoAsBackground: true,
@@ -1582,9 +2634,11 @@ async function startServer() {
   });
 
   // Save Theme config
-  app.post("/api/config/theme", async (req, res) => {
+  app.post("/api/config/theme", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const config = {
+        companyId,
         mode: req.body.mode || "light",
         primaryColor: req.body.primaryColor || "#1E88E5",
         headerColor: req.body.headerColor || req.body.primaryColor || "#1E88E5",
@@ -1597,18 +2651,19 @@ async function startServer() {
         backgroundLogoOpacity: typeof req.body.backgroundLogoOpacity === "number" ? req.body.backgroundLogoOpacity : 0.07,
         updatedAt: new Date().toISOString()
       };
-      await setDocument("config", "theme", config);
+      await setDocument("config", getConfigDocId("theme", companyId), config);
       res.json(config);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-
   // Get Custom Statuses
-  app.get("/api/config/status", async (req, res) => {
+  app.get("/api/config/status", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      let docData = await getDocument<any>("config", "status");
+      const companyId = req.authUser!.companyId;
+      const statusDocId = getConfigDocId("status", companyId);
+      let docData = await getDocument<any>("config", statusDocId);
       const defaultStatuses = [
         "Aguardando técnico",
         "Em avaliação",
@@ -1624,8 +2679,8 @@ async function startServer() {
         "Não reclamado/Abandonado"
       ];
       if (!docData || !docData.list) {
-        docData = { list: defaultStatuses };
-        await setDocument("config", "status", docData);
+        docData = { list: defaultStatuses, companyId };
+        await setDocument("config", statusDocId, docData);
       }
       res.json(docData.list);
     } catch (error: any) {
@@ -1634,14 +2689,16 @@ async function startServer() {
   });
 
   // Add Custom Status
-  app.post("/api/config/status", async (req, res) => {
+  app.post("/api/config/status", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
+      const statusDocId = getConfigDocId("status", companyId);
       const newStatus = req.body.status;
       if (!newStatus || typeof newStatus !== "string" || !newStatus.trim()) {
         return res.status(400).json({ error: "Status inválido" });
       }
       
-      let docData = await getDocument<any>("config", "status");
+      let docData = await getDocument<any>("config", statusDocId);
       const defaultStatuses = [
         "Aguardando técnico",
         "Em avaliação",
@@ -1661,7 +2718,7 @@ async function startServer() {
       const trimmed = newStatus.trim();
       if (!list.includes(trimmed)) {
         list.push(trimmed);
-        await setDocument("config", "status", { list });
+        await setDocument("config", statusDocId, { list, companyId });
       }
       res.json(list);
     } catch (error: any) {
@@ -1670,18 +2727,20 @@ async function startServer() {
   });
 
   // Delete Custom Status
-  app.delete("/api/config/status", async (req, res) => {
+  app.delete("/api/config/status", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
+      const statusDocId = getConfigDocId("status", companyId);
       const statusToDelete = req.body.status;
       if (!statusToDelete || typeof statusToDelete !== "string") {
         return res.status(400).json({ error: "Status inválido" });
       }
-      let docData = await getDocument<any>("config", "status");
+      let docData = await getDocument<any>("config", statusDocId);
       if (!docData || !docData.list) {
         return res.status(404).json({ error: "Configuração não encontrada" });
       }
       const updatedList = docData.list.filter((s: string) => s !== statusToDelete);
-      await setDocument("config", "status", { list: updatedList });
+      await setDocument("config", statusDocId, { list: updatedList, companyId });
       res.json(updatedList);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1689,9 +2748,9 @@ async function startServer() {
   });
 
   // Get Scheduled feedbacks
-  app.get("/api/feedbacks", async (req, res) => {
+  app.get("/api/feedbacks", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<any>("feedbacks");
+      const list = await getCollectionForCompany<any>("feedbacks", req.authUser!.companyId);
       res.json(list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1699,12 +2758,14 @@ async function startServer() {
   });
 
   // Create manual or custom feedback
-  app.post("/api/feedbacks", async (req, res) => {
+  app.post("/api/feedbacks", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const { clienteName, clientePhone, clienteId, atendimentoId, vendaId, item, brand, model, controlNumber, messageText, scheduledTime } = req.body;
       const fbId = "fb-" + Date.now() + "-" + Math.random().toString(36).substring(2, 6);
       const newFeedback = {
         id: fbId,
+        companyId: req.authUser!.companyId,
+        createdBy: req.authUser!.id,
         clienteId: clienteId || "",
         clienteName: clienteName || "Cliente",
         clientePhone: clientePhone || "",
@@ -1727,19 +2788,19 @@ async function startServer() {
   });
 
   // Sync / Backfill post-sale feedback for all finalized atendimentos and sales
-  app.post("/api/feedbacks/sync", async (req, res) => {
+  app.post("/api/feedbacks/sync", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const [atendimentos, existingFeedbacks, vendas] = await Promise.all([
-        getCollection<Atendimento>("atendimentos"),
-        getCollection<any>("feedbacks"),
-        getCollection<Venda>("vendas")
+        getCollectionForCompany<Atendimento>("atendimentos", companyId),
+        getCollectionForCompany<any>("feedbacks", companyId),
+        getCollectionForCompany<Venda>("vendas", companyId)
       ]);
 
       const existingAtendimentoIds = new Set(existingFeedbacks.map(f => f.atendimentoId).filter(Boolean));
       const existingVendaIds = new Set(existingFeedbacks.map(f => f.vendaId).filter(Boolean));
 
       let createdCount = 0;
-      // 1. Process finalized atendimentos
       const finalizedList = atendimentos.filter(a => 
         a.status === "finalizado" || 
         a.detailedStatus === "Pronto para entrega" || 
@@ -1748,7 +2809,7 @@ async function startServer() {
 
       for (const at of finalizedList) {
         if (!existingAtendimentoIds.has(at.id)) {
-          const created = await scheduleFeedbackForAtendimento(at);
+          const created = await scheduleFeedbackForAtendimento(at, companyId);
           if (created) {
             createdCount++;
             existingAtendimentoIds.add(at.id);
@@ -1756,7 +2817,6 @@ async function startServer() {
         }
       }
 
-      // 2. Process vendas with client name
       const eligibleVendas = vendas.filter(v => 
         v.status !== "estornada" && 
         v.clienteName && 
@@ -1765,7 +2825,7 @@ async function startServer() {
 
       for (const v of eligibleVendas) {
         if (!existingVendaIds.has(v.id)) {
-          const created = await scheduleFeedbackForVenda(v);
+          const created = await scheduleFeedbackForVenda(v, companyId);
           if (created) {
             createdCount++;
             existingVendaIds.add(v.id);
@@ -1773,7 +2833,7 @@ async function startServer() {
         }
       }
 
-      const updatedFeedbacks = await getCollection<any>("feedbacks");
+      const updatedFeedbacks = await getCollectionForCompany<any>("feedbacks", companyId);
       res.json({
         success: true,
         syncedCount: createdCount,
@@ -1787,15 +2847,19 @@ async function startServer() {
   });
 
   // Update feedback status or text
-  app.put("/api/feedbacks/:id", async (req, res) => {
+  app.put("/api/feedbacks/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const existing = await getDocument<any>("feedbacks", id);
       if (!existing) return res.status(404).json({ error: "Feedback não encontrado." });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
 
       const updated = {
         ...existing,
         ...req.body,
+        companyId: resolveEffectiveCompanyId(existing),
         sentAt: req.body.status === "sent" ? (existing.sentAt || new Date().toISOString()) : existing.sentAt
       };
       await setDocument("feedbacks", id, updated);
@@ -1806,8 +2870,13 @@ async function startServer() {
   });
 
   // Delete feedback
-  app.delete("/api/feedbacks/:id", async (req, res) => {
+  app.delete("/api/feedbacks/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const existing = await getDocument<any>("feedbacks", req.params.id);
+      if (!existing) return res.status(404).json({ error: "Feedback não encontrado." });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       await deleteDocument("feedbacks", req.params.id);
       res.json({ success: true });
     } catch (error: any) {
@@ -1815,18 +2884,19 @@ async function startServer() {
     }
   });
 
-  // History / Reports
-  app.get("/api/reports", async (req, res) => {
+  // History / Reports (Admin only, scoped by companyId)
+  app.get("/api/reports", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const { type, date, startDate, endDate, offset } = req.query;
       const offsetQuery = offset ? Number(offset) : null;
 
       const [pagamentos, despesas, atendimentos, vendas, produtos] = await Promise.all([
-        getCollection<Pagamento>("pagamentos"),
-        getCollection<Despesa>("despesas"),
-        getCollection<Atendimento>("atendimentos"),
-        getCollection<Venda>("vendas"),
-        getCollection<Produto>("produtos")
+        getCollectionForCompany<Pagamento>("pagamentos", companyId),
+        getCollectionForCompany<Despesa>("despesas", companyId),
+        getCollectionForCompany<Atendimento>("atendimentos", companyId),
+        getCollectionForCompany<Venda>("vendas", companyId),
+        getCollectionForCompany<Produto>("produtos", companyId)
       ]);
 
       const productCostMap = new Map<string, number>();
@@ -1867,12 +2937,10 @@ async function startServer() {
         return localDate >= startLimitStr && localDate <= endLimitStr;
       };
 
-      // Set of estornada sales to exclude
       const estornadaVendaIds = new Set(
         vendas.filter(v => v.status === "estornada").map(v => v.id)
       );
 
-      // Filter payments in the range and deduplicate by atendimentoId
       const rawFilteredPayments = pagamentos.filter(p => {
         if (!p.date || !matchDateRange(p.date)) return false;
         if (p.status === "estornada") return false;
@@ -1891,19 +2959,15 @@ async function startServer() {
         filteredPayments.push(p);
       });
 
-      // Filter expenses in the range
       const filteredExpenses = despesas.filter(d => matchDateRange(d.date));
 
-      // Detailed service orders closed in this range
       const closedOrders = atendimentos.filter(a => {
         if (a.status !== "finalizado" || !a.exitDate) return false;
         return matchDateRange(a.exitDate);
       });
 
-      // Filter direct sales in the range (exclude estornadas)
       const filteredVendas = vendas.filter(v => matchDateRange(v.date) && v.status !== "estornada");
 
-      // Direct sales product financials
       let directSalesRevenue = 0;
       let directSalesCost = 0;
       filteredVendas.forEach(v => {
@@ -1918,7 +2982,6 @@ async function startServer() {
         });
       });
 
-      // Service orders product financials
       let serviceProductsRevenue = 0;
       let serviceProductsCost = 0;
       closedOrders.forEach(a => {
@@ -1937,21 +3000,24 @@ async function startServer() {
       const productCost = directSalesCost + serviceProductsCost;
       const productGrossProfit = productRevenue - productCost;
 
-      // Totals
       let totalCash = 0;
       let totalCard = 0;
       filteredPayments.forEach(p => {
-        if (p.method === "cash") totalCash += p.totalAmount;
-        else totalCard += p.totalAmount;
+        if (p.splitPayments) {
+          totalCash += Number(p.splitPayments.cash || 0);
+          totalCard += Number(p.splitPayments.pix || 0) + Number(p.splitPayments.debit || 0) + Number(p.splitPayments.credit || 0);
+        } else if (p.method === "cash") {
+          totalCash += p.totalAmount;
+        } else {
+          totalCard += p.totalAmount;
+        }
       });
 
       const totalRevenue = totalCash + totalCard;
       const totalExpense = filteredExpenses.reduce((acc, d) => acc + d.amount, 0);
       const grossProfit = totalRevenue - productCost;
       const netProfit = totalRevenue - productCost - totalExpense;
-      const balance = netProfit;
 
-      // Calculate Top Sold Products
       const productSalesMap = new Map<string, {
         productId: string;
         name: string;
@@ -2015,7 +3081,6 @@ async function startServer() {
 
       const topSoldProducts = Array.from(productSalesMap.values()).sort((a, b) => b.quantitySold - a.quantitySold);
 
-      // Calculate Inventory Summary
       let totalStockUnits = 0;
       let totalStockValueCost = 0;
       let totalStockValuePrice = 0;
@@ -2071,10 +3136,9 @@ async function startServer() {
   });
 
   // Vendas Directas REST
-  app.get("/api/vendas", async (req, res) => {
+  app.get("/api/vendas", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const list = await getCollection<Venda>("vendas");
-      // Sort sales by date descending
+      const list = await getCollectionForCompany<Venda>("vendas", req.authUser!.companyId);
       list.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
       res.json(list);
     } catch (error: any) {
@@ -2083,18 +3147,18 @@ async function startServer() {
     }
   });
 
-  app.post("/api/vendas", async (req, res) => {
+  app.post("/api/vendas", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const { clienteId, clienteName, items, totalAmount, receivedAmount, change, method, splitPayments, sellerId, sellerName, observations, garantia } = req.body;
 
       if (!items || items.length === 0) {
         return res.status(400).json({ message: "A venda deve conter pelo menos um item." });
       }
 
-      // Check stock
       for (const item of items) {
         const p = await getDocument<Produto>("produtos", item.productId);
-        if (!p) {
+        if (!p || !belongsToCompany(p, companyId)) {
           return res.status(400).json({ message: `Produto ${item.name} não encontrado.` });
         }
         if (p.stock < item.quantity) {
@@ -2102,18 +3166,19 @@ async function startServer() {
         }
       }
 
-      // Decrement stock for each item sold
       for (const item of items) {
         const p = await getDocument<Produto>("produtos", item.productId);
-        if (p) {
+        if (p && belongsToCompany(p, companyId)) {
           p.stock = Math.max(0, p.stock - item.quantity);
           await setDocument("produtos", p.id, p);
         }
       }
 
-      const vendaId = "vend-" + Date.now();
-      const newVenda: Venda = {
+      const vendaId = "vend-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newVenda: any = {
         id: vendaId,
+        companyId,
+        createdBy: req.authUser!.id,
         clienteId: clienteId || null,
         clienteName: clienteName || "Consumidor Final",
         items,
@@ -2123,20 +3188,20 @@ async function startServer() {
         method,
         splitPayments: splitPayments || null,
         date: new Date().toISOString(),
-        sellerId: sellerId || null,
-        sellerName: sellerName || "Balcão",
+        sellerId: sellerId || req.authUser!.id,
+        sellerName: sellerName || req.authUser!.name || "Balcão",
         observations: observations || "",
         garantia: garantia || "Garantia de 90 dias (3 meses)",
         status: "finalizada"
       };
 
-      // Save venda document
       await setDocument("vendas", vendaId, newVenda);
 
-      // Create matching payment entry so it registers in dashboard statistics, caixa flow, and financial summaries
-      const payId = "pay-venda-" + Date.now();
-      const newPayment: Pagamento = {
+      const payId = "pay-venda-" + Date.now() + "-" + crypto.randomBytes(2).toString("hex");
+      const newPayment: any = {
         id: payId,
+        companyId,
+        createdBy: req.authUser!.id,
         vendaId,
         isVendaDirecta: true,
         totalAmount,
@@ -2148,8 +3213,7 @@ async function startServer() {
       };
       await setDocument("pagamentos", payId, newPayment);
 
-      // Schedule feedback for direct sale if customer info is present
-      await scheduleFeedbackForVenda(newVenda);
+      await scheduleFeedbackForVenda(newVenda, companyId);
 
       res.status(201).json({ success: true, venda: newVenda, payment: newPayment });
     } catch (error: any) {
@@ -2158,25 +3222,33 @@ async function startServer() {
     }
   });
 
-  app.get("/api/vendas/:id", async (req, res) => {
+  app.get("/api/vendas/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const item = await getDocument<Venda>("vendas", req.params.id);
       if (!item) return res.status(404).json({ error: "Venda não encontrada" });
+      if (!belongsToCompany(item, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       res.json(item);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.put("/api/vendas/:id", async (req, res) => {
+  app.put("/api/vendas/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const id = req.params.id;
       const existing = await getDocument<Venda>("vendas", id);
       if (!existing) return res.status(404).json({ message: "Venda não encontrada" });
+      if (!belongsToCompany(existing, req.authUser!.companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
 
       const updated = {
         ...existing,
-        ...req.body
+        ...req.body,
+        id,
+        companyId: resolveEffectiveCompanyId(existing)
       };
       await setDocument("vendas", id, updated);
       res.json(updated);
@@ -2186,23 +3258,26 @@ async function startServer() {
   });
 
   // Estorno / Devolução de Venda
-  app.post("/api/vendas/:id/estorno", async (req, res) => {
+  app.post("/api/vendas/:id/estorno", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const id = req.params.id;
       const { reason = "Devolução de Mercadoria", returnStock = true, createSangria = true } = req.body;
       const venda = await getDocument<Venda>("vendas", id);
       if (!venda) return res.status(404).json({ error: "Venda não encontrada" });
+      if (!belongsToCompany(venda, companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
 
       if (venda.status === "estornada") {
         return res.status(400).json({ error: "Esta venda já foi estornada anteriormente." });
       }
 
-      // 1. Return stock if requested
       if (returnStock && venda.items && venda.items.length > 0) {
         for (const item of venda.items) {
           if (item.productId) {
             const p = await getDocument<Produto>("produtos", item.productId);
-            if (p) {
+            if (p && belongsToCompany(p, companyId)) {
               p.stock = (Number(p.stock) || 0) + (Number(item.quantity) || 1);
               await setDocument("produtos", p.id, p);
             }
@@ -2210,18 +3285,18 @@ async function startServer() {
         }
       }
 
-      // 2. Mark venda as estornada
       venda.status = "estornada";
       venda.estornoReason = reason;
       venda.estornoDate = new Date().toISOString();
       await setDocument("vendas", id, venda);
 
-      // 3. Create cash outflow / sangria / despesa if requested so cash balance matches
-      let createdDespesa: Despesa | null = null;
+      let createdDespesa: any = null;
       if (createSangria) {
         const despId = "d-estorno-" + Date.now();
         createdDespesa = {
           id: despId,
+          companyId,
+          createdBy: req.authUser!.id,
           description: `Estorno/Devolução: ${reason} (Venda #${id})`,
           amount: Number(venda.totalAmount) || 0,
           date: new Date().toISOString()
@@ -2242,17 +3317,22 @@ async function startServer() {
   });
 
   // Delete Venda (Hard delete with stock restoration if needed)
-  app.delete("/api/vendas/:id", async (req, res) => {
+  app.delete("/api/vendas/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const id = req.params.id;
       const { returnStock = true } = req.body || {};
       const venda = await getDocument<Venda>("vendas", id);
+      if (!venda) return res.status(404).json({ error: "Venda não encontrada" });
+      if (!belongsToCompany(venda, companyId)) {
+        return res.status(403).json({ error: "Acesso negado." });
+      }
       
-      if (venda && returnStock && venda.status !== "estornada" && venda.items) {
+      if (returnStock && venda.status !== "estornada" && venda.items) {
         for (const item of venda.items) {
           if (item.productId) {
             const p = await getDocument<Produto>("produtos", item.productId);
-            if (p) {
+            if (p && belongsToCompany(p, companyId)) {
               p.stock = (Number(p.stock) || 0) + (Number(item.quantity) || 1);
               await setDocument("produtos", p.id, p);
             }
@@ -2267,9 +3347,10 @@ async function startServer() {
     }
   });
 
-  // Admin clear test data endpoint
-  app.post("/api/admin/clear-test-data", async (req, res) => {
+  // Admin clear test data endpoint (strictly scoped to the authenticated admin's companyId!)
+  app.post("/api/admin/clear-test-data", requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
+      const companyId = req.authUser!.companyId;
       const collections = [
         "clientes",
         "atendimentos",
@@ -2280,31 +3361,485 @@ async function startServer() {
         "marcas",
         "itens",
         "pagamentos",
-        "vendas"
+        "vendas",
+        "checklists",
+        "agendamentos",
+        "feedbacks"
       ];
       
       for (const col of collections) {
         const colRef = collection(db, col);
         const snapshot = await getDocs(colRef);
         for (const docSnap of snapshot.docs) {
-          await deleteDoc(doc(db, col, docSnap.id));
+          const data = docSnap.data();
+          if (belongsToCompany(data, companyId)) {
+            await deleteDoc(doc(db, col, docSnap.id));
+          }
         }
       }
       
-      // Reset config
-      const configRef = doc(db, "config", "main");
+      const configRef = doc(db, "config", getConfigDocId("main", companyId));
       await setDoc(configRef, convertToFirestore({
         nextControlNumber: 1,
         printerConfigured: false,
         hasBeenCleared: true,
+        companyId,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        createdBy: "system"
+        createdBy: req.authUser!.id
       }));
       
-      res.json({ success: true, message: "Todos os dados de teste foram removidos! O sistema agora está limpo e o contador de OS foi resetado para 0001." });
+      res.json({ success: true, message: "Os dados desta loja foram zerados e o contador de OS foi resetado para 0001." });
     } catch (error: any) {
       console.error("Error clearing database:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // ==========================================================
+  // SUPER ADMIN ROUTES (Exclusive to michel.lima20000@gmail.com)
+  // ==========================================================
+
+  app.get("/api/super-admin/accounts", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const [allUsers, allCompanies, allAtendimentos, allClientes] = await Promise.all([
+        getCollection<any>("users"),
+        getCollection<any>("companies"),
+        getCollection<any>("atendimentos"),
+        getCollection<any>("clientes")
+      ]);
+
+      const companyMap = new Map<string, any>();
+      allCompanies.forEach(c => companyMap.set(c.id, c));
+
+      const osCountMap = new Map<string, number>();
+      allAtendimentos.forEach(a => {
+        const cid = resolveEffectiveCompanyId(a);
+        osCountMap.set(cid, (osCountMap.get(cid) || 0) + 1);
+      });
+
+      const cliCountMap = new Map<string, number>();
+      allClientes.forEach(c => {
+        const cid = resolveEffectiveCompanyId(c);
+        cliCountMap.set(cid, (cliCountMap.get(cid) || 0) + 1);
+      });
+
+      const storeGroups = new Map<string, { admins: any[]; employees: any[]; company: any | null }>();
+
+      allUsers.forEach(u => {
+        const cid = resolveUserCompanyId(u);
+        if (!storeGroups.has(cid)) {
+          storeGroups.set(cid, { admins: [], employees: [], company: companyMap.get(cid) || null });
+        }
+        const grp = storeGroups.get(cid)!;
+        const cleanU = sanitizeUser(u);
+        if (u.role === "admin" || isSuperAdminEmail(u.email) || LEGACY_MASTER_EMAILS.has(String(u.email || "").toLowerCase())) {
+          grp.admins.push(cleanU);
+        } else {
+          grp.employees.push(cleanU);
+        }
+      });
+
+      const accounts: any[] = [];
+      storeGroups.forEach((grp, cid) => {
+        grp.admins.sort((a, b) => {
+          const aSup = isSuperAdminEmail(a.email) ? 1 : 0;
+          const bSup = isSuperAdminEmail(b.email) ? 1 : 0;
+          if (aSup !== bSup) return bSup - aSup;
+          return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+        });
+
+        const owners = grp.admins.length > 0 ? grp.admins : (grp.employees[0] ? [grp.employees[0]] : []);
+        const adminIdSet = new Set(grp.admins.map(a => a.id));
+
+        owners.forEach((owner, idx) => {
+          const comp = cid !== DEFAULT_COMPANY_ID ? grp.company : null;
+          const masterComp = cid === DEFAULT_COMPANY_ID ? grp.company : null;
+          const emailLower = String(owner.email || "").trim().toLowerCase();
+          const isMasterStore = isSuperAdminEmail(emailLower);
+
+          const rawStatus = String(owner.status || comp?.status || "ativo").toLowerCase();
+          const normalizedStatus = isMasterStore
+            ? "ativo"
+            : (rawStatus === "bloqueado" || rawStatus === "inactive" || rawStatus === "inativo" || rawStatus === "suspended")
+              ? "bloqueado"
+              : rawStatus === "pendente"
+                ? "pendente"
+                : "ativo";
+
+          const expiresAt = isMasterStore ? null : (owner.expiresAt || comp?.expiresAt || null);
+          const rawExpiresDate = isMasterStore ? null : (owner.expiresDate || comp?.expiresDate || null);
+          const { daysRemaining, isExpired, expiresDateStr } = expiresAt || rawExpiresDate
+            ? getDaysRemainingFromExpiration(expiresAt, rawExpiresDate)
+            : { daysRemaining: null, isExpired: false, expiresDateStr: null };
+
+          const lastPayAmount = owner.lastPaymentAmount ?? comp?.lastPaymentAmount ?? null;
+          const historyList = Array.isArray(owner.paymentHistory)
+            ? owner.paymentHistory
+            : Array.isArray(comp?.paymentHistory)
+              ? comp.paymentHistory
+              : [];
+          const totalPaidVal =
+            owner.totalPaid ??
+            comp?.totalPaid ??
+            (historyList.length > 0
+              ? historyList.reduce((acc: number, item: any) => acc + (Number(item.amount) || 0), 0)
+              : (lastPayAmount !== null && lastPayAmount !== undefined ? Number(lastPayAmount) : 0));
+
+          const lastPayDateRaw = owner.lastPaymentDate || comp?.lastPaymentDate || null;
+          const lastPayDateStr =
+            owner.lastPaymentDateStr ||
+            comp?.lastPaymentDateStr ||
+            extractCalendarDateStr(lastPayDateRaw);
+          const monthlyAmountVal =
+            owner.monthlyAmount ?? comp?.monthlyAmount ?? lastPayAmount ?? null;
+          const paymentNoticeVal = owner.paymentNotice || comp?.paymentNotice || null;
+
+          const ownerEmployees = grp.admins.length <= 1
+            ? grp.employees
+            : grp.employees.filter(e =>
+                e.createdBy === owner.id ||
+                (idx === 0 && (!e.createdBy || !adminIdSet.has(e.createdBy)))
+              );
+
+          accounts.push({
+            userId: owner.id,
+            companyId: cid,
+            companyName: isMasterStore
+              ? (masterComp?.name || owner.companyName || "Minha Assistência Principal")
+              : (owner.companyName || comp?.name || `Assistência de ${owner.name}`),
+            ownerName: owner.name || emailLower.split("@")[0],
+            ownerEmail: emailLower,
+            phone: owner.phone || comp?.phone || "",
+            isMasterStore,
+            status: normalizedStatus,
+            expiresAt,
+            expiresDate: expiresDateStr,
+            isExpired,
+            daysRemaining,
+            daysPaid: owner.daysPaid || comp?.daysPaid || null,
+            lastPaymentDate: lastPayDateRaw,
+            lastPaymentDateStr: lastPayDateStr,
+            lastPaymentAmount: lastPayAmount,
+            monthlyAmount: monthlyAmountVal !== null && monthlyAmountVal !== undefined ? Number(monthlyAmountVal) : null,
+            totalPaid: Math.round((Number(totalPaidVal) || 0) * 100) / 100,
+            paymentHistory: historyList,
+            paymentNotice: paymentNoticeVal,
+            paymentNotes: owner.paymentNotes || comp?.paymentNotes || "",
+            activatedAt: owner.activatedAt || comp?.activatedAt || null,
+            createdAt: owner.createdAt || comp?.createdAt || null,
+            employees: ownerEmployees,
+            employeesCount: ownerEmployees.length,
+            ordersCount: osCountMap.get(cid) || 0,
+            clientsCount: cliCountMap.get(cid) || 0
+          });
+        });
+      });
+
+      // Sort: master first, pendente next, recent first
+      accounts.sort((a, b) => {
+        if (a.isMasterStore && !b.isMasterStore) return -1;
+        if (!a.isMasterStore && b.isMasterStore) return 1;
+        if (a.status === "pendente" && b.status !== "pendente") return -1;
+        if (a.status !== "pendente" && b.status === "pendente") return 1;
+        return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+      });
+
+      res.json({ accounts });
+    } catch (error: any) {
+      console.error("Super admin list accounts error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.get("/api/super-admin/billing-config", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const config = await getSuperAdminBillingConfig();
+      res.json({ config });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.put("/api/super-admin/billing-config", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const current = await getSuperAdminBillingConfig();
+      const parsedDefault = parseCurrencyInput(req.body?.defaultMonthlyAmount);
+      const updated: BillingConfig = {
+        pixKey: String(req.body?.pixKey ?? current.pixKey).trim(),
+        pixKeyType: req.body?.pixKeyType || current.pixKeyType || "email",
+        receiverName: String(req.body?.receiverName ?? current.receiverName).trim() || "Michel Lima",
+        receiverCity: String(req.body?.receiverCity ?? current.receiverCity).trim() || "SAO PAULO",
+        defaultMonthlyAmount: parsedDefault !== null && parsedDefault > 0 ? parsedDefault : current.defaultMonthlyAmount,
+        reminderDays: Math.max(1, Math.min(30, Math.round(Number(req.body?.reminderDays ?? current.reminderDays) || 5))),
+        whatsapp: String(req.body?.whatsapp ?? current.whatsapp ?? "").trim(),
+        instructions: String(req.body?.instructions ?? current.instructions ?? "").trim(),
+        updatedAt: new Date().toISOString()
+      };
+      if (!updated.pixKey) {
+        return res.status(400).json({ error: "Informe uma Chave PIX válida para cobrança." });
+      }
+      await setDoc(doc(db, "config", "super_admin_billing"), convertToFirestore(updated));
+      res.json({ success: true, config: updated, message: "Configuração de PIX para cobrança salva com sucesso!" });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.post("/api/super-admin/accounts/:userId/activate", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.params.userId;
+      const existingUser = await getDocument<any>("users", userId);
+      if (!existingUser) return res.status(404).json({ error: "Conta não encontrada." });
+
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower)) {
+        return res.status(400).json({ error: "A conta do Administrador Supremo já tem acesso vitalício permanente." });
+      }
+
+      const {
+        mode = "monthly",
+        months = 1,
+        days = 30,
+        expiresAt: customExpiresAt,
+        paymentDate,
+        paymentAmount,
+        monthlyAmount,
+        paymentNotes,
+        recordPayment = true,
+        fromNow
+      } = req.body || {};
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const todayBr = getTodayBrazilDateStr(now);
+      const companyId = resolveUserCompanyId(existingUser);
+      const isSharedPrincipal = companyId === DEFAULT_COMPANY_ID;
+      const existingCompany = !isSharedPrincipal ? await getDocument<any>("companies", companyId) : null;
+
+      // Exact calendar date the customer made the PIX payment (defaults to today in Brazil)
+      const payDateStr = extractCalendarDateStr(paymentDate) || todayBr;
+      const paymentDateIso = dateStrToNoonUtcIso(payDateStr);
+
+      let nextExpiresDate: string | null = null;
+      let nextExpiresAt: string | null = null;
+      let daysPaidNum: number | null = null;
+
+      if (mode === "lifetime") {
+        nextExpiresDate = null;
+        nextExpiresAt = null;
+      } else if (mode === "date" && customExpiresAt) {
+        const targetDateStr = extractCalendarDateStr(String(customExpiresAt));
+        if (!targetDateStr) {
+          return res.status(400).json({ error: "Data de vencimento inválida." });
+        }
+        nextExpiresDate = targetDateStr;
+        nextExpiresAt = dateStrToBrazilEndOfDayIso(targetDateStr);
+        daysPaidNum = Math.max(0, diffCalendarDays(payDateStr, targetDateStr));
+      } else if (mode === "monthly") {
+        const numMonths = Math.max(1, Math.min(60, Math.round(Number(months) || 1)));
+        const currentExpDateStr = extractCalendarDateStr(
+          existingUser.expiresDate || existingCompany?.expiresDate || existingUser.expiresAt || existingCompany?.expiresAt
+        );
+        const baseDateStr =
+          !fromNow && currentExpDateStr && diffCalendarDays(todayBr, currentExpDateStr) > 0 && diffCalendarDays(payDateStr, currentExpDateStr) > 0
+            ? payDateStr
+            : payDateStr;
+        // Always calculate from the payment date when paymentDate is provided, preserving exact same day of month (e.g. 30/11 -> 30/12)
+        nextExpiresDate = addMonthsSameDay(baseDateStr, numMonths);
+        nextExpiresAt = dateStrToBrazilEndOfDayIso(nextExpiresDate);
+        daysPaidNum = Math.max(1, diffCalendarDays(baseDateStr, nextExpiresDate));
+      } else {
+        const numDays = Math.max(1, Math.min(3650, Math.round(Number(days) || 30)));
+        daysPaidNum = numDays;
+        const currentExpDateStr = extractCalendarDateStr(
+          existingUser.expiresDate || existingCompany?.expiresDate || existingUser.expiresAt || existingCompany?.expiresAt
+        );
+        const baseDateStr =
+          !fromNow && mode === "renew" && currentExpDateStr && diffCalendarDays(todayBr, currentExpDateStr) > 0
+            ? currentExpDateStr
+            : payDateStr;
+        nextExpiresDate = addDaysToDateStr(baseDateStr, numDays);
+        nextExpiresAt = dateStrToBrazilEndOfDayIso(nextExpiresDate);
+      }
+
+      const parsedAmount = parseCurrencyInput(paymentAmount);
+      const parsedMonthly = parseCurrencyInput(monthlyAmount);
+      const prevLastAmount = existingUser.lastPaymentAmount ?? existingCompany?.lastPaymentAmount ?? null;
+      const amountVal = parsedAmount !== null ? parsedAmount : prevLastAmount;
+      const nextMonthlyAmount =
+        parsedMonthly !== null && parsedMonthly > 0
+          ? parsedMonthly
+          : (existingUser.monthlyAmount ?? existingCompany?.monthlyAmount ?? (amountVal !== null && Number(amountVal) > 0 ? Number(amountVal) : null));
+
+      const existingHistory: any[] = Array.isArray(existingUser.paymentHistory)
+        ? [...existingUser.paymentHistory]
+        : Array.isArray(existingCompany?.paymentHistory)
+          ? [...existingCompany.paymentHistory]
+          : [];
+
+      const prevTotalPaid =
+        existingUser.totalPaid ??
+        existingCompany?.totalPaid ??
+        (existingHistory.length > 0
+          ? existingHistory.reduce((acc, item) => acc + (Number(item.amount) || 0), 0)
+          : (prevLastAmount !== null && prevLastAmount !== undefined ? Number(prevLastAmount) : 0));
+
+      const notesVal = paymentNotes !== undefined ? String(paymentNotes).trim() : (existingUser.paymentNotes || existingCompany?.paymentNotes || "");
+
+      let nextTotalPaid = Number(prevTotalPaid) || 0;
+      if (parsedAmount !== null && parsedAmount > 0 && recordPayment !== false) {
+        existingHistory.unshift({
+          date: paymentDateIso,
+          dateStr: payDateStr,
+          amount: parsedAmount,
+          days: daysPaidNum,
+          expiresDate: nextExpiresDate,
+          notes: notesVal,
+          recordedBy: req.authUser!.email
+        });
+        nextTotalPaid = Math.round((nextTotalPaid + parsedAmount) * 100) / 100;
+      }
+
+      const userUpdates: any = {
+        ...existingUser,
+        companyId,
+        status: "ativo",
+        expiresAt: nextExpiresAt,
+        expiresDate: nextExpiresDate,
+        daysPaid: daysPaidNum,
+        lastPaymentDate: paymentDateIso,
+        lastPaymentDateStr: payDateStr,
+        lastPaymentAmount: amountVal,
+        monthlyAmount: nextMonthlyAmount,
+        totalPaid: Math.round(nextTotalPaid * 100) / 100,
+        paymentHistory: existingHistory.slice(0, 50),
+        paymentNotice: null,
+        paymentNotes: notesVal,
+        activatedAt: existingUser.activatedAt || nowIso,
+        activatedBy: req.authUser!.email,
+        updatedAt: nowIso
+      };
+      await setDoc(doc(db, "users", userId), convertToFirestore(userUpdates));
+
+      if (!isSharedPrincipal) {
+        const storeName = existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`;
+        const companyUpdates: any = {
+          ...(existingCompany || {}),
+          id: companyId,
+          name: storeName,
+          ownerId: userId,
+          ownerName: existingUser.name || emailLower.split("@")[0],
+          ownerEmail: emailLower,
+          status: "active",
+          expiresAt: nextExpiresAt,
+          expiresDate: nextExpiresDate,
+          daysPaid: daysPaidNum,
+          lastPaymentDate: paymentDateIso,
+          lastPaymentDateStr: payDateStr,
+          lastPaymentAmount: amountVal,
+          monthlyAmount: nextMonthlyAmount,
+          totalPaid: Math.round(nextTotalPaid * 100) / 100,
+          paymentHistory: existingHistory.slice(0, 50),
+          paymentNotice: null,
+          paymentNotes: notesVal,
+          activatedAt: existingCompany?.activatedAt || nowIso,
+          activatedBy: req.authUser!.email,
+          createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+        await setDoc(doc(db, "companies", companyId), convertToFirestore(companyUpdates));
+      }
+
+      res.json({
+        success: true,
+        expiresAt: nextExpiresAt,
+        expiresDate: nextExpiresDate,
+        lastPaymentDate: paymentDateIso,
+        lastPaymentDateStr: payDateStr,
+        lastPaymentAmount: amountVal,
+        monthlyAmount: nextMonthlyAmount,
+        totalPaid: Math.round(nextTotalPaid * 100) / 100,
+        daysPaid: daysPaidNum,
+        status: "ativo",
+        message: nextExpiresDate
+          ? `Conta ativada! PIX em ${formatDateStrBR(payDateStr)} • Próximo vencimento em ${formatDateStrBR(nextExpiresDate)}.`
+          : "Conta ativada com acesso vitalício (sem vencimento)!"
+      });
+    } catch (error: any) {
+      console.error("Super admin activate error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.post("/api/super-admin/accounts/:userId/status", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.params.userId;
+      const existingUser = await getDocument<any>("users", userId);
+      if (!existingUser) return res.status(404).json({ error: "Conta não encontrada." });
+
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower)) {
+        return res.status(400).json({ error: "Não é permitido bloquear ou desativar a conta do Administrador Supremo." });
+      }
+
+      const rawStatus = String(req.body?.status || "").toLowerCase();
+      const nextUserStatus = ["ativo", "pendente", "bloqueado"].includes(rawStatus) ? rawStatus : "bloqueado";
+      const nextCompStatus = nextUserStatus === "ativo" ? "active" : nextUserStatus;
+      const nowIso = new Date().toISOString();
+      const companyId = resolveUserCompanyId(existingUser);
+
+      await setDoc(doc(db, "users", userId), convertToFirestore({
+        ...existingUser,
+        companyId,
+        status: nextUserStatus,
+        updatedAt: nowIso
+      }));
+
+      if (companyId !== DEFAULT_COMPANY_ID) {
+        const existingCompany = await getDocument<any>("companies", companyId);
+        await setDoc(doc(db, "companies", companyId), convertToFirestore({
+          ...(existingCompany || {}),
+          id: companyId,
+          name: existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`,
+          ownerId: userId,
+          ownerEmail: emailLower,
+          status: nextCompStatus,
+          createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
+          updatedAt: nowIso
+        }));
+      }
+
+      res.json({
+        success: true,
+        status: nextUserStatus,
+        message: nextUserStatus === "ativo"
+          ? "Conta reativada com sucesso!"
+          : nextUserStatus === "pendente"
+            ? "Conta colocada em aguardando ativação."
+            : "Conta bloqueada/pausada com sucesso!"
+      });
+    } catch (error: any) {
+      console.error("Super admin status error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.delete("/api/super-admin/accounts/:userId", requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.params.userId;
+      const existingUser = await getDocument<any>("users", userId);
+      if (!existingUser) return res.status(404).json({ error: "Conta não encontrada." });
+
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower) || userId === "u-1") {
+        return res.status(400).json({ error: "A conta do Administrador Supremo não pode ser removida." });
+      }
+
+      await deleteDocument("users", userId);
+      res.json({ success: true, message: "Conta removida da listagem de acesso." });
+    } catch (error: any) {
+      console.error("Super admin delete error:", error);
       res.status(500).json({ error: error.message });
     }
   });

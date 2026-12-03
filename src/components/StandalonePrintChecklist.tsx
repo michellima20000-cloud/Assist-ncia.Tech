@@ -30,18 +30,6 @@ export default function StandalonePrintChecklist({
       return;
     }
 
-    try {
-      const stored = sessionStorage.getItem("active_print_checklist");
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (parsed) {
-          setChecklist(parsed);
-          setLoading(false);
-          return;
-        }
-      }
-    } catch (_) {}
-
     fetch(`/api/checklists/${checklistId}`)
       .then(res => (res.ok ? res.json() : null))
       .then(data => {

@@ -247,12 +247,16 @@ export default function ChecklistScreen({
     };
   };
 
-  // Open print modal with preview and printing actions
-  const handleOpenPrintModal = (blank = false, specificChecklist?: Checklist) => {
+  // Direct print using window.print() with optimized layout
+  const handleDirectPrint = (blank = false, specificChecklist?: Checklist) => {
     const target = specificChecklist || buildCurrentChecklist();
     setPrintChecklist(target);
     setIsBlankPrint(blank);
-    setPrintModalOpen(true);
+
+    // Call window.print()
+    setTimeout(() => {
+      window.print();
+    }, 60);
   };
 
   // Save checklist
@@ -384,12 +388,12 @@ export default function ChecklistScreen({
 
         {/* Action Buttons Top Right */}
         <div className="flex items-center gap-2 flex-wrap no-print">
-          {/* Main "Imprimir" Button */}
+          {/* Main "Imprimir" Button utilizing window.print() */}
           <button
             type="button"
-            onClick={() => handleOpenPrintModal(false)}
+            onClick={() => handleDirectPrint(false)}
             className="px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold rounded-xl flex items-center gap-2 shadow-sm transition cursor-pointer"
-            title="Visualizar e Imprimir Checklist"
+            title="Imprimir Checklist agora com layout limpo e otimizado para papel"
           >
             <Printer className="w-4 h-4" />
             Imprimir
@@ -544,7 +548,7 @@ export default function ChecklistScreen({
                       type="button"
                       onClick={e => {
                         e.stopPropagation();
-                        handleOpenPrintModal(false, chk);
+                        handleDirectPrint(false, chk);
                       }}
                       className="px-3 py-1.5 text-xs font-bold text-slate-800 hover:text-purple-700 bg-white hover:bg-purple-50 rounded-lg border border-slate-200 transition flex items-center gap-1.5 cursor-pointer shadow-2xs"
                       title="Imprimir este Checklist"
@@ -1056,12 +1060,26 @@ export default function ChecklistScreen({
             <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
               <button
                 type="button"
-                onClick={() => handleOpenPrintModal(false)}
+                onClick={() => handleDirectPrint(false)}
                 className="px-5 py-2.5 bg-slate-900 hover:bg-black text-white text-xs font-bold rounded-xl shadow-sm flex items-center gap-2 transition cursor-pointer"
-                title="Abrir prévia e imprimir"
+                title="Imprimir agora com window.print()"
               >
                 <Printer className="w-4 h-4 text-purple-300" />
                 Imprimir
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setPrintChecklist(buildCurrentChecklist());
+                  setIsBlankPrint(false);
+                  setPrintModalOpen(true);
+                }}
+                className="px-3.5 py-2.5 bg-purple-50 hover:bg-purple-100 text-purple-800 text-xs font-bold rounded-xl border border-purple-200 flex items-center gap-1.5 transition cursor-pointer"
+                title="Visualizar prévia antes de imprimir"
+              >
+                <Eye className="w-4 h-4 text-purple-600" />
+                Prévia
               </button>
 
               <button

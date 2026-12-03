@@ -1,4 +1,9 @@
 import { ThemeConfig, ThemeMode } from "../types";
+import { getActiveCompanyId } from "./authSession";
+
+function getThemeStorageKey(): string {
+  return `tech_system_theme_${getActiveCompanyId()}`;
+}
 
 export const DEFAULT_THEME: ThemeConfig = {
   mode: "light",
@@ -27,7 +32,7 @@ export const THEME_COLOR_PRESETS = [
 
 export function getStoredTheme(): ThemeConfig {
   try {
-    const raw = localStorage.getItem("tech_system_theme");
+    const raw = localStorage.getItem(getThemeStorageKey());
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
@@ -85,7 +90,7 @@ export function applyThemeToDOM(theme: ThemeConfig) {
 export async function persistTheme(theme: ThemeConfig): Promise<ThemeConfig> {
   // Save locally first for instant UX
   try {
-    localStorage.setItem("tech_system_theme", JSON.stringify(theme));
+    localStorage.setItem(getThemeStorageKey(), JSON.stringify(theme));
     applyThemeToDOM(theme);
   } catch (e) {
     console.error("Erro ao salvar tema localmente:", e);

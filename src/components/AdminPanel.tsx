@@ -689,7 +689,9 @@ GARANTIA: ${at.garantia || "Garantia de 90 dias (3 meses)"}`;
       if (res.ok) {
         const data = await res.json();
         alert(data.message || "Sistema zerado com sucesso!");
-        window.location.reload();
+        await Promise.all([fetchUsers(), fetchServices(), fetchProducts(), fetchAuxiliary()]);
+        if (onDataChange) onDataChange();
+        setActiveMenu("main");
       } else {
         alert("Erro ao zerar o banco de dados.");
       }
@@ -2450,14 +2452,22 @@ GARANTIA: ${at.garantia || "Garantia de 90 dias (3 meses)"}`;
                 </div>
                 <div>
                   <label className="block text-slate-600 font-medium mb-1">Nível de Acesso</label>
-                  <select
-                    value={userForm.role}
-                    onChange={(e) => setUserForm({ ...userForm, role: e.target.value as "admin" | "employee" })}
-                    className="w-full p-2.5 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-500 transition"
-                  >
-                    <option value="employee">Funcionário comum (Atendente)</option>
-                    <option value="admin">Administrador</option>
-                  </select>
+                  {userForm.id && (userForm.role === "admin" || userForm.id === currentUser?.id) ? (
+                    <input
+                      type="text"
+                      readOnly
+                      value="Administrador Principal da Loja"
+                      className="w-full p-2.5 bg-slate-100 border border-slate-200 rounded-lg text-slate-600 font-semibold outline-none cursor-not-allowed"
+                    />
+                  ) : (
+                    <select
+                      value="employee"
+                      onChange={() => setUserForm({ ...userForm, role: "employee" })}
+                      className="w-full p-2.5 bg-white border border-slate-200 rounded-lg outline-none focus:border-blue-500 transition"
+                    >
+                      <option value="employee">Funcionário comum (Atendente)</option>
+                    </select>
+                  )}
                 </div>
                 <div>
                   <label className="block text-slate-600 font-medium mb-1">
@@ -2474,7 +2484,11 @@ GARANTIA: ${at.garantia || "Garantia de 90 dias (3 meses)"}`;
               </div>
 
               <div className="flex gap-2 justify-end pt-2 border-t border-blue-100/60">
-                {userForm.id && userForm.id !== "u-1" && userForm.email.toLowerCase() !== "michel.lima20000@gmail.com" && (
+                {userForm.id &&
+                  userForm.role !== "admin" &&
+                  userForm.id !== currentUser?.id &&
+                  userForm.id !== "u-1" &&
+                  userForm.email.toLowerCase() !== "michel.lima20000@gmail.com" && (
                   <button
                     type="button"
                     onClick={() => requestDeleteEmployee(userForm)}
@@ -2510,10 +2524,10 @@ GARANTIA: ${at.garantia || "Garantia de 90 dias (3 meses)"}`;
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h4 className="font-bold text-sm text-slate-800">
-                  Funcionários e Usuários do Sistema ({employees.length})
+                  Conta Principal & Funcionários da Loja ({employees.length})
                 </h4>
                 <p className="text-xs text-slate-400">
-                  Lista de todas as contas registradas para acesso ao sistema
+                  Exibindo os administradores e funcionários cadastrados nesta loja
                 </p>
               </div>
               <button
@@ -2533,8 +2547,9 @@ GARANTIA: ${at.garantia || "Garantia de 90 dias (3 meses)"}`;
                 </div>
               ) : (
                 employees.map(emp => {
-                  const isPrimaryAdmin = emp.id === "u-1" || emp.email?.toLowerCase() === "michel.lima20000@gmail.com";
+                  const isPrimaryAdmin = emp.role === "admin" || emp.id === "u-1" || emp.email?.toLowerCase() === "michel.lima20000@gmail.com";
                   const isCurrent = currentUser && (emp.id === currentUser.id || emp.email?.toLowerCase() === currentUser.email?.toLowerCase());
+                  const showPrincipalBadge = isCurrent || emp.id === "u-1" || emp.email?.toLowerCase() === "michel.lima20000@gmail.com";
 
                   return (
                     <div
@@ -2559,7 +2574,7 @@ GARANTIA: ${at.garantia || "Garantia de 90 dias (3 meses)"}`;
                                 Você
                               </span>
                             )}
-                            {isPrimaryAdmin && (
+                            {showPrincipalBadge && emp.role === "admin" && (
                               <span className="text-[10px] bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-bold flex items-center gap-0.5">
                                 <ShieldCheck className="w-3 h-3" /> Admin Principal
                               </span>

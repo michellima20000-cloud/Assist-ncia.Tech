@@ -2,10 +2,14 @@ import React, { useState, useEffect } from "react";
 import {
   Printer, LogOut, ShieldAlert, CheckCircle, Clock, PlusCircle, Hammer, ArrowRight,
   Calendar, FileText, UserCheck, ShieldCheck, RefreshCw, Barcode, HelpCircle, QrCode,
-  ShoppingBag, MessageSquare, Eye, EyeOff, Moon, Sun, Palette, ClipboardCheck
+  ShoppingBag, MessageSquare, Eye, EyeOff, Moon, Sun, Palette, ClipboardCheck, Crown, AlertTriangle
 } from "lucide-react";
 import { User, Atendimento, DashboardStats, ThemeConfig } from "./types";
-import { getStoredTheme, applyThemeToDOM, persistTheme, getHeaderBackground } from "./lib/theme";
+import { DEFAULT_THEME, getStoredTheme, applyThemeToDOM, persistTheme, getHeaderBackground } from "./lib/theme";
+import { setAuthSession, clearAuthSession, getAuthUser, getAuthToken, getActiveCompanyId } from "./lib/authSession";
+import { getDaysRemainingFromExpiration, formatDateStrBR } from "./lib/dateUtils";
+import { onAuthStateChanged, signOut } from "firebase/auth";
+import { auth } from "./lib/firebase";
 
 // Component imports
 import Login from "./components/Login";
@@ -19,7 +23,6 @@ import ChecklistScreen from "./components/ChecklistScreen";
 import Clientes from "./components/Clientes";
 import PrinterConfig from "./components/PrinterConfig";
 import ReceiptModal from "./components/ReceiptModal";
-import ProductScanner from "./components/ProductScanner";
 import Vendas from "./components/Vendas";
 import FeedbackAutomation from "./components/FeedbackAutomation";
 import ListaReposicao from "./components/ListaReposicao";
@@ -28,6 +31,7 @@ import { ExpensesModal } from "./components/ExpensesModal";
 import FaturamentoDetalhadoModal from "./components/FaturamentoDetalhadoModal";
 import AparelhosStatusModal from "./components/AparelhosStatusModal";
 import StandalonePrintChecklist from "./components/StandalonePrintChecklist";
+import SuperAdminPanel from "./components/SuperAdminPanel";
 
 type ActiveTab =
   | "dashboard"
@@ -41,6 +45,7 @@ type ActiveTab =
   | "clientes"
   | "revisao"
   | "admin"
+  | "super_admin"
   | "printer"
   | "vendas"
   | "feedback"
@@ -53,10 +58,6 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => {
     try {
       const savedTab = sessionStorage.getItem("active_tab") as ActiveTab;
-      const hasDraft = localStorage.getItem("os_entrada_draft");
-      if (hasDraft && (!savedTab || savedTab === "entrada")) {
-        return "entrada";
-      }
       if (savedTab) return savedTab;
     } catch (_) {}
     return "dashboard";
@@ -67,6 +68,16 @@ export default function App() {
       sessionStorage.setItem("active_tab", activeTab);
     } catch (_) {}
   }, [activeTab]);
+
+  useEffect(() => {
+    if (
+      activeTab === "super_admin" &&
+      currentUser &&
+      !(currentUser.isSuperAdmin || currentUser.email?.toLowerCase() === "michel.lima20000@gmail.com")
+    ) {
+      setActiveTab("dashboard");
+    }
+  }, [activeTab, currentUser]);
   const [atendimentoFlowMode, setAtendimentoFlowMode] = useState<"atendimento" | "saida">("atendimento");
   const [hideValues, setHideValues] = useState<boolean>(() => {
     return localStorage.getItem("hideValues") === "true";
@@ -88,21 +99,37 @@ export default function App() {
   const [readyFeedbackCount, setReadyFeedbackCount] = useState<number>(0);
 
   // Theme & Appearance Management
-  const [theme, setTheme] = useState<ThemeConfig>(() => getStoredTheme());
+  const [theme, setTheme] = useState<ThemeConfig>(DEFAULT_THEME);
 
   useEffect(() => {
-    applyThemeToDOM(theme);
+    if (!currentUser) {
+      setTheme(DEFAULT_THEME);
+      applyThemeToDOM(DEFAULT_THEME);
+      return;
+    }
+
+    const cachedTheme = getStoredTheme();
+    setTheme(cachedTheme);
+    applyThemeToDOM(cachedTheme);
+
+    let cancelled = false;
     fetch("/api/config/theme")
-      .then(res => res.json())
+      .then(res => (res.ok ? res.json() : null))
       .then(data => {
-        if (data && data.mode) {
+        if (!cancelled && data && data.mode) {
           setTheme(data);
           applyThemeToDOM(data);
-          localStorage.setItem("tech_system_theme", JSON.stringify(data));
+          try {
+            localStorage.setItem(`tech_system_theme_${getActiveCompanyId()}`, JSON.stringify(data));
+          } catch (_) {}
         }
       })
       .catch(() => {});
-  }, []);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, currentUser?.companyId]);
 
   const handleThemeChange = (newTheme: ThemeConfig) => {
     setTheme(newTheme);
@@ -131,51 +158,39 @@ export default function App() {
   const [receiptPhone, setReceiptPhone] = useState("");
   const [receiptClientName, setReceiptClientName] = useState("");
 
-  // Product QR & Barcode scanner states
-  const [globalScannerOpen, setGlobalScannerOpen] = useState(false);
   const [publicOSLoading, setPublicOSLoading] = useState(false);
 
-  // Load public OS tracking if present in URL
+  // Load public OS tracking if present in URL (safe non-PII lookup)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const osParam = params.get("os") || params.get("control");
     if (osParam) {
       setPublicOSLoading(true);
-      Promise.all([
-        fetch("/api/atendimentos").then(res => res.json()).catch(() => []),
-        fetch("/api/clientes").then(res => res.json()).catch(() => [])
-      ])
-        .then(([ats, cls]) => {
-          if (Array.isArray(ats)) {
-            const found = ats.find((a: any) => a.controlNumber === osParam || a.id === osParam);
-            if (found) {
-              const cleanId = (val: any) => String(val || "").trim().toLowerCase();
-              const target = cleanId(found.clienteId);
-              const clientObj = Array.isArray(cls) ? cls.find((c: any) => c && cleanId(c.id) === target) : null;
-              const clientName = clientObj ? clientObj.name : "Consumidor Final";
-              const clientPhone = clientObj ? clientObj.phone : "";
-
-              const recStr = `ORDEM DE SERVIÇO
+      fetch(`/api/public/track?os=${encodeURIComponent(osParam)}`)
+        .then(async (res) => {
+          if (!res.ok) return null;
+          return res.json();
+        })
+        .then((found) => {
+          if (found && found.controlNumber) {
+            const recStr = `ACOMPANHAMENTO DE ORDEM DE SERVIÇO
 CONTROLE: ${found.controlNumber}
-CLIENTE: ${clientName}
-FONE: ${clientPhone}
-${clientObj?.cnpj ? `CNPJ: ${clientObj.cnpj}` : (clientObj?.cpf ? `CPF: ${clientObj.cpf}` : "")}
+STATUS: ${found.detailedStatus || (found.status === "entrega" ? "Pronto / Entregue" : "Em andamento na assistência")}
 APARELHO: ${found.item} ${found.brand} ${found.model}
 DEFEITO: ${found.defeito || "Avaliação técnica"}
-DATA: ${new Date(found.entryDate).toLocaleString("pt-BR")}
-SERVICOS REALIZADOS:
-${(found.services || []).map((s: any) => `- ${s.name}: R$ ${s.price.toFixed(2)}`).join("\n")}
-TOTAL GERAL: R$ ${found.totalAmount.toFixed(2)}`;
+ENTRADA: ${new Date(found.entryDate).toLocaleString("pt-BR")}
+${found.exitDate ? `SAÍDA: ${new Date(found.exitDate).toLocaleString("pt-BR")}\n` : ""}SERVIÇOS REGISTRADOS:
+${(found.services || []).length > 0 ? (found.services || []).map((s: any) => `- ${s.name}: R$ ${Number(s.price || 0).toFixed(2)}`).join("\n") : "- Em avaliação"}
+TOTAL ESTIMADO: R$ ${Number(found.totalAmount || 0).toFixed(2)}`;
 
-              triggerReceiptPreview(
-                "Acompanhamento de Ordem de Serviço",
-                recStr,
-                clientPhone,
-                clientName
-              );
-            } else {
-              alert("Ordem de serviço não encontrada.");
-            }
+            triggerReceiptPreview(
+              "Acompanhamento de Ordem de Serviço",
+              recStr,
+              "",
+              ""
+            );
+          } else {
+            alert("Ordem de serviço não encontrada.");
           }
           setPublicOSLoading(false);
         })
@@ -186,27 +201,36 @@ TOTAL GERAL: R$ ${found.totalAmount.toFixed(2)}`;
     }
   }, []);
 
-  // Load user session on start
+  // Restore Firebase/Google session into in-memory auth state on page load
   useEffect(() => {
-    const savedUser = localStorage.getItem("user_session");
-    const savedToken = localStorage.getItem("user_token");
-    if (savedUser && savedToken) {
-      try {
-        const parsedUser = JSON.parse(savedUser);
-        if (parsedUser && typeof parsedUser === "object" && parsedUser.id) {
-          setCurrentUser(parsedUser);
-          setToken(savedToken);
-        } else {
-          // If the parsed object is invalid, clean it up
-          localStorage.removeItem("user_session");
-          localStorage.removeItem("user_token");
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (fbUser && fbUser.email && !getAuthUser()) {
+        try {
+          const idToken = await fbUser.getIdToken();
+          const res = await fetch("/api/auth/firebase-login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email: fbUser.email,
+              name: fbUser.displayName || fbUser.email.split("@")[0],
+              uid: fbUser.uid,
+              idToken
+            })
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.user && data?.token) {
+              setAuthSession(data.user, data.token);
+              setCurrentUser(data.user);
+              setToken(data.token);
+            }
+          }
+        } catch (err) {
+          console.warn("Falha ao restaurar sessão Firebase:", err);
         }
-      } catch (err) {
-        console.error("Failed to parse user session", err);
-        localStorage.removeItem("user_session");
-        localStorage.removeItem("user_token");
       }
-    }
+    });
+    return () => unsubscribe();
   }, []);
 
   // Fetch stats from backend
@@ -239,59 +263,67 @@ TOTAL GERAL: R$ ${found.totalAmount.toFixed(2)}`;
     }
   }, [currentUser, activeTab]);
 
+  // Keep currentUser expiration & status fresh from /api/auth/me
+  useEffect(() => {
+    if (!currentUser) return;
+    let cancelled = false;
+    fetch("/api/auth/me")
+      .then(async res => {
+        if (res.status === 401) {
+          handleLogout();
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
+      .then(data => {
+        if (!cancelled && data?.user) {
+          const mergedUser: User = { ...currentUser, ...data.user };
+          const activeToken = getAuthToken() || token || "";
+          if (activeToken) {
+            setAuthSession(mergedUser, activeToken);
+          }
+          if (
+            mergedUser.expiresDate !== currentUser.expiresDate ||
+            mergedUser.expiresAt !== currentUser.expiresAt ||
+            mergedUser.daysRemaining !== currentUser.daysRemaining
+          ) {
+            setCurrentUser(mergedUser);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, activeTab]);
+
   const handleLoginSuccess = (user: User, userToken: string) => {
+    setAuthSession(user, userToken);
     setCurrentUser(user);
     setToken(userToken);
-    localStorage.setItem("user_session", JSON.stringify(user));
-    localStorage.setItem("user_token", userToken);
     setActiveTab("dashboard");
   };
 
   const handleLogout = () => {
+    try {
+      localStorage.removeItem(`os_entrada_draft_${getActiveCompanyId()}`);
+      localStorage.removeItem("os_entrada_draft");
+      sessionStorage.removeItem("active_tab");
+    } catch (_) {}
+    clearAuthSession();
+    signOut(auth).catch(() => {});
     setCurrentUser(null);
     setToken(null);
-    localStorage.removeItem("user_session");
-    localStorage.removeItem("user_token");
+    setStats({
+      naAssistenciaCount: 0,
+      entregaCount: 0,
+      financials: { cash: 0, card: 0, pending: 0, expenses: 0, totalCollected: 0 }
+    });
+    setReadyFeedbackCount(0);
+    setSelectedAtendimento(null);
+    setTheme(DEFAULT_THEME);
+    applyThemeToDOM(DEFAULT_THEME);
     setActiveTab("dashboard");
-  };
-
-  // Build and display daily summary ESC/POS ticket
-  const handlePrintDailySummary = async () => {
-    try {
-      const todayStr = new Date().toLocaleDateString('sv-SE');
-      const offset = new Date().getTimezoneOffset();
-      const res = await fetch(`/api/reports?type=daily&date=${todayStr}&offset=${offset}`);
-      if (res.ok) {
-        const data = await res.json();
-        const { summary, closedOrders } = data;
-
-        const summaryText = `FECHAMENTO DO DIA (TÉRMICO)
-DATA: ${new Date().toLocaleDateString("pt-BR")}
-HORA: ${new Date().toLocaleTimeString("pt-BR")}
-------------------------
-ORDENS ENTREGUES HOJE:
-${closedOrders.length === 0 ? "Nenhuma OS encerrada hoje." : closedOrders.map((o: any) => `- ${o.controlNumber}: R$ ${o.totalAmount.toFixed(2)}`).join("\n")}
-------------------------
-RESUMO DO CAIXA:
-(+) EM ESPÉCIE: R$ ${summary.cash.toFixed(2)}
-(+) EM CARTÃO:  R$ ${summary.card.toFixed(2)}
-------------------------
-TOTAL ARRECADADO: R$ ${summary.revenue.toFixed(2)}
-(-) DESPESAS:     R$ ${summary.expense.toFixed(2)}
-------------------------
-SALDO DE HOJE:    R$ ${summary.balance.toFixed(2)}
-------------------------
-ASSINATURA RESPONSÁVEL:
-
-________________________`;
-
-        setReceiptTitle("Resumo Financeiro Diário");
-        setReceiptContent(summaryText);
-        setReceiptOpen(true);
-      }
-    } catch (err) {
-      console.error("Erro ao imprimir fechamento", err);
-    }
   };
 
   // Callback helper for receipt modals triggered from other panels
@@ -362,6 +394,17 @@ ________________________`;
   }
 
   const isAdmin = currentUser.role === "admin";
+  const isSuperAdmin = Boolean(
+    currentUser.isSuperAdmin || currentUser.email?.toLowerCase() === "michel.lima20000@gmail.com"
+  );
+  const accountExpiration = !isSuperAdmin
+    ? getDaysRemainingFromExpiration(currentUser.expiresAt, currentUser.expiresDate)
+    : { daysRemaining: null, isExpired: false, expiresDateStr: null };
+  const showExpirationReminder =
+    !isSuperAdmin &&
+    accountExpiration.daysRemaining !== null &&
+    accountExpiration.daysRemaining >= 0 &&
+    accountExpiration.daysRemaining <= 5;
 
   return (
     <div className={`min-h-screen flex flex-col font-sans transition-colors duration-200 ${
@@ -396,12 +439,44 @@ ________________________`;
           <div className="flex items-center gap-4">
             <div className="text-right hidden sm:block">
               <p className="text-xs font-bold leading-none">{currentUser.name}</p>
-              <span className="text-[9px] bg-white/15 px-1.5 py-0.5 rounded-full text-blue-50 font-bold uppercase tracking-wider inline-block mt-1">
-                {isAdmin ? "Administrador" : "Funcionário"}
-              </span>
+              <div className="flex items-center justify-end gap-1.5 mt-1">
+                <span className="text-[9px] bg-white/15 px-1.5 py-0.5 rounded-full text-blue-50 font-bold uppercase tracking-wider inline-block">
+                  {isSuperAdmin ? "Admin Supremo" : isAdmin ? "Administrador" : "Funcionário"}
+                </span>
+                {!isSuperAdmin && accountExpiration.expiresDateStr && (
+                  <span
+                    className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold inline-block ${
+                      showExpirationReminder
+                        ? "bg-amber-400 text-slate-950 animate-pulse"
+                        : "bg-emerald-400/20 text-emerald-100"
+                    }`}
+                    title="Validade da assinatura da loja"
+                  >
+                    {showExpirationReminder
+                      ? accountExpiration.daysRemaining === 0
+                        ? `Vence HOJE (${formatDateStrBR(accountExpiration.expiresDateStr)})`
+                        : `Falta(m) ${accountExpiration.daysRemaining}d • Vence ${formatDateStrBR(accountExpiration.expiresDateStr)}`
+                      : `Até ${formatDateStrBR(accountExpiration.expiresDateStr)}`}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center gap-1">
+              {isSuperAdmin && (
+                <button
+                  onClick={() => setActiveTab("super_admin")}
+                  className={`px-2.5 py-1.5 rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer border ${
+                    activeTab === "super_admin"
+                      ? "bg-amber-400 text-slate-950 border-amber-200 font-black shadow-md"
+                      : "bg-amber-500/25 hover:bg-amber-500/40 border-amber-300/40 text-amber-100 font-bold"
+                  }`}
+                  title="Administrador Supremo — Gerenciar Contas, Ativações e Tempo de Acesso"
+                >
+                  <Crown className={`w-4 h-4 shrink-0 ${activeTab === "super_admin" ? "text-slate-950" : "text-amber-300"}`} />
+                  <span className="text-xs font-extrabold hidden md:inline">SUPREMO</span>
+                </button>
+              )}
               <button
                 onClick={() => setHideValues(prev => !prev)}
                 className={`p-2 rounded-xl text-white transition flex items-center justify-center cursor-pointer ${
@@ -437,35 +512,6 @@ ________________________`;
                 </span>
               </button>
               <button
-                onClick={() => setActiveTab("personalizacao")}
-                className={`p-2 rounded-xl text-white transition flex items-center justify-center gap-1.5 ${
-                  activeTab === "personalizacao"
-                    ? "bg-white/25 text-white ring-2 ring-white/50"
-                    : "hover:bg-white/10 active:bg-white/15"
-                }`}
-                title="Personalizar Cores e Layout"
-              >
-                <Palette className="w-5 h-5 text-amber-200" />
-                <span className="text-xs font-extrabold hidden xl:inline">
-                  CORES
-                </span>
-              </button>
-              <button
-                onClick={() => setGlobalScannerOpen(true)}
-                className="p-2 hover:bg-white/10 active:bg-white/15 rounded-xl text-white transition flex items-center justify-center cursor-pointer"
-                title="Leitor de Peças (QR & Código de Barras)"
-                aria-label="Leitor de Peças"
-              >
-                <QrCode className="w-5 h-5 text-amber-300" />
-              </button>
-              <button
-                onClick={handlePrintDailySummary}
-                className="p-2 hover:bg-white/10 active:bg-white/15 rounded-xl text-white transition flex items-center justify-center"
-                title="Imprimir Resumo do Dia"
-              >
-                <Printer className="w-5 h-5" />
-              </button>
-              <button
                 onClick={handleLogout}
                 className="p-2 hover:bg-red-600/30 active:bg-red-600/40 rounded-xl text-red-100 transition flex items-center justify-center"
                 title="Sair do Sistema"
@@ -476,6 +522,33 @@ ________________________`;
           </div>
         </div>
       </header>
+
+      {/* 5-DAY PAYMENT EXPIRATION REMINDER BANNER ABOVE ACCOUNT */}
+      {showExpirationReminder && (
+        <div
+          className={`no-print print:hidden border-b px-4 py-2.5 ${
+            accountExpiration.daysRemaining === 0
+              ? "bg-red-600 text-white border-red-700"
+              : "bg-amber-400 text-slate-950 border-amber-500"
+          }`}
+        >
+          <div className="max-w-6xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-extrabold">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                {accountExpiration.daysRemaining === 0
+                  ? `AVISO DE PAGAMENTO: O acesso do sistema vence HOJE (${formatDateStrBR(accountExpiration.expiresDateStr)})! Realize o pagamento do PIX para evitar bloqueio.`
+                  : accountExpiration.daysRemaining === 1
+                    ? `AVISO DE PAGAMENTO: Falta apenas 1 dia para expirar o pagamento do sistema (Vencimento: ${formatDateStrBR(accountExpiration.expiresDateStr)}).`
+                    : `AVISO DE VENCIMENTO: Faltam ${accountExpiration.daysRemaining} dias para expirar o pagamento do seu sistema (Vencimento: ${formatDateStrBR(accountExpiration.expiresDateStr)}).`}
+              </span>
+            </div>
+            <span className="text-[11px] uppercase tracking-wider opacity-90 shrink-0">
+              Conta: {currentUser.name}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* WORKSPACE AREA */}
       <main className="flex-1 max-w-6xl w-full mx-auto p-4 relative">
@@ -802,6 +875,22 @@ ________________________`;
                     <p className="text-[10px] text-slate-500 font-semibold mt-0.5">Logo, Fundo & Cores</p>
                   </div>
                 </button>
+
+                {/* ADMINISTRADOR SUPREMO (EXCLUSIVO DO DONO DO SISTEMA) */}
+                {isSuperAdmin && (
+                  <button
+                    onClick={() => setActiveTab("super_admin")}
+                    className="p-5 bg-gradient-to-br from-slate-900 to-slate-800 border border-amber-400/50 hover:border-amber-400 rounded-2xl shadow-md text-center flex flex-col items-center gap-3 transition group cursor-pointer"
+                  >
+                    <div className="w-12 h-12 bg-amber-400 text-slate-950 rounded-2xl flex items-center justify-center group-hover:scale-105 transition-transform duration-200 shadow-sm">
+                      <Crown className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <span className="font-extrabold text-sm text-amber-300">ADMIN SUPREMO</span>
+                      <p className="text-[10px] text-slate-300 font-semibold mt-0.5">Ativar Contas & Tempo</p>
+                    </div>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -968,6 +1057,11 @@ TERMO: Autorizo o diagnóstico.`;
           />
         )}
 
+        {/* SUPER ADMIN PANEL (EXCLUSIVE TO SYSTEM OWNER) */}
+        {activeTab === "super_admin" && isSuperAdmin && (
+          <SuperAdminPanel onBack={() => setActiveTab("dashboard")} />
+        )}
+
         {/* PERSONALIZAÇÃO DE CORES & MODO BLACK */}
         {activeTab === "personalizacao" && (
           <Personalizacao
@@ -1060,18 +1154,6 @@ TERMO: Autorizo o diagnóstico.`;
           setActiveTab("atendimento");
         }}
       />
-
-      {/* GLOBAL PRODUCT SCANNER OVERLAY */}
-      {globalScannerOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="w-full max-w-4xl">
-            <ProductScanner
-              onClose={() => setGlobalScannerOpen(false)}
-              mode="view"
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -1,8 +1,7 @@
 import React, { useState } from "react";
-import { LogIn, Key, Mail, ShieldAlert, UserPlus, LogIn as LogInIcon, Copy, Check, ExternalLink } from "lucide-react";
+import { LogIn, Key, Mail, ShieldAlert, UserPlus, LogIn as LogInIcon, Copy, Check, ExternalLink, Store, Phone } from "lucide-react";
 import { 
   signInWithEmailAndPassword, 
-  createUserWithEmailAndPassword, 
   signInWithPopup 
 } from "firebase/auth";
 import { auth, googleProvider } from "../lib/firebase";
@@ -14,6 +13,8 @@ interface LoginProps {
 
 export default function Login({ onLoginSuccess }: LoginProps) {
   const [name, setName] = useState("");
+  const [companyName, setCompanyName] = useState("");
+  const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [isRegistering, setIsRegistering] = useState(false);
@@ -57,13 +58,17 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   };
 
   const handleBackendSession = async (firebaseUser: any) => {
+    const idToken = typeof firebaseUser.getIdToken === "function" ? await firebaseUser.getIdToken() : undefined;
     const response = await fetch("/api/auth/firebase-login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         email: firebaseUser.email,
         name: name.trim() || firebaseUser.displayName || firebaseUser.email?.split("@")[0],
-        uid: firebaseUser.uid
+        companyName: companyName.trim(),
+        phone: phone.trim(),
+        uid: firebaseUser.uid,
+        idToken
       }),
     });
 
@@ -76,11 +81,14 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     if (!response.ok) {
       if (response.status === 403) {
         if (data.pendingApproval) {
-          setSuccessNotice(data.message || "Conta registrada! Aguardando ativação pelo Administrador Geral no painel de administração.");
+          setSuccessNotice(
+            data.message ||
+              "Conta cadastrada! Aguardando liberação e ativação pelo Administrador Principal após o pagamento."
+          );
           setError("");
           return;
         }
-        setError(data.message || "Sua conta está desativada ou bloqueada pelo Administrador Geral.");
+        setError(data.message || "Sua conta está desativada, expirada ou bloqueada pelo Administrador Principal.");
         return;
       }
       throw new Error(data.message || data.error || `Erro de autenticação (status ${response.status})`);
@@ -98,34 +106,44 @@ export default function Login({ onLoginSuccess }: LoginProps) {
 
     try {
       if (isRegistering) {
-        try {
-          const userCredential = await createUserWithEmailAndPassword(auth, email, password);
-          await handleBackendSession(userCredential.user);
+        if (password.length < 6) {
+          setError("A senha deve ter pelo menos 6 caracteres.");
           return;
-        } catch (regErr: any) {
-          // If Firebase Auth registration fails or restricted, register directly in users collection
-          const regRes = await fetch("/api/users", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              name: name.trim() || email.split("@")[0],
-              email: email.trim().toLowerCase(),
-              password: password,
-              role: "employee",
-              status: "pendente",
-              avatarIcon: "user",
-              avatarColor: "cyan"
-            })
-          });
-
-          if (regRes.ok) {
-            setSuccessNotice("🎉 Cadastro realizado com sucesso!\n\nSua conta foi criada e está aguardando ativação pelo Administrador Geral no Painel de Administração. O administrador poderá aprovar seu acesso, definir seu nível (Atendente, Técnico, etc.) e seu ícone.");
-            setPassword("");
-            setIsRegistering(false);
-            return;
-          }
-          throw regErr;
         }
+        const regRes = await fetch("/api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: name.trim() || email.trim().split("@")[0],
+            companyName: companyName.trim(),
+            phone: phone.trim(),
+            email: email.trim().toLowerCase(),
+            password
+          })
+        });
+
+        let regData: any = {};
+        try {
+          regData = await regRes.json();
+        } catch (_) {}
+
+        if (!regRes.ok) {
+          setError(regData.message || regData.error || "Não foi possível criar a conta. Verifique os dados.");
+          return;
+        }
+
+        if (regData.pendingApproval || !regData.token) {
+          setSuccessNotice(
+            regData.message ||
+              "Conta cadastrada com sucesso! Aguarde a ativação pelo Administrador Principal após confirmação do pagamento."
+          );
+          setPassword("");
+          setIsRegistering(false);
+          return;
+        }
+
+        onLoginSuccess(regData.user, regData.token);
+        return;
       } else {
         // 1. Try local/backend authentication first
         let backendData: any = null;
@@ -142,7 +160,15 @@ export default function Login({ onLoginSuccess }: LoginProps) {
             onLoginSuccess(backendData.user, backendData.token);
             return;
           } else if (backendRes.status === 403) {
-            setError(backendData.message || "Acesso negado: Conta inativa ou pendente de ativação pelo Administrador Geral.");
+            if (backendData.pendingApproval) {
+              setSuccessNotice(
+                backendData.message ||
+                  "Sua conta ainda aguarda ativação pelo Administrador Principal após pagamento."
+              );
+              setError("");
+              return;
+            }
+            setError(backendData.message || "Acesso negado: Conta inativa, vencida ou aguardando ativação pelo Administrador Principal.");
             return;
           }
         } catch (_) {}
@@ -174,38 +200,6 @@ export default function Login({ onLoginSuccess }: LoginProps) {
       const friendlyMsg = translateError(err.code);
       const rawDetail = err.code ? `[${err.code}] ${err.message}` : err.message || String(err);
       setError(`${friendlyMsg}\n\nDetalhe Técnico: ${rawDetail}`);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleQuickAdminLogin = async () => {
-    setError("");
-    setLoading(true);
-    try {
-      const res = await fetch("/api/auth/quick-admin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        onLoginSuccess(data.user, data.token);
-        return;
-      }
-      // Fallback
-      const resFallback = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: "michel.lima20000@gmail.com", password: "admin" })
-      });
-      if (resFallback.ok) {
-        const data = await resFallback.json();
-        onLoginSuccess(data.user, data.token);
-        return;
-      }
-      setError("Não foi possível realizar o login rápido de administrador.");
-    } catch (err: any) {
-      setError("Erro ao conectar com o servidor: " + (err.message || String(err)));
     } finally {
       setLoading(false);
     }
@@ -323,24 +317,62 @@ export default function Login({ onLoginSuccess }: LoginProps) {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             {isRegistering && (
-              <div>
-                <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">
-                  Nome Completo
-                </label>
-                <div className="relative">
-                  <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
-                    <UserPlus className="w-5 h-5" />
-                  </span>
-                  <input
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="Ex: Carlos Eduardo da Silva"
-                    className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E88E5] focus:bg-white transition-all duration-200"
-                  />
+              <>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">
+                    Nome Completo
+                  </label>
+                  <div className="relative">
+                    <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                      <UserPlus className="w-5 h-5" />
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Ex: Carlos Eduardo da Silva"
+                      className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E88E5] focus:bg-white transition-all duration-200"
+                    />
+                  </div>
                 </div>
-              </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">
+                    Nome da Loja / Assistência
+                  </label>
+                  <div className="relative">
+                    <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                      <Store className="w-5 h-5" />
+                    </span>
+                    <input
+                      type="text"
+                      value={companyName}
+                      onChange={(e) => setCompanyName(e.target.value)}
+                      placeholder="Ex: Tech Cell Assistência (opcional)"
+                      className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E88E5] focus:bg-white transition-all duration-200"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">
+                    WhatsApp / Telefone
+                  </label>
+                  <div className="relative">
+                    <span className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-400">
+                      <Phone className="w-5 h-5" />
+                    </span>
+                    <input
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder="(00) 90000-0000 (opcional)"
+                      className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-[#1E88E5] focus:bg-white transition-all duration-200"
+                    />
+                  </div>
+                </div>
+              </>
             )}
 
             <div>
@@ -391,7 +423,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
               ) : (
                 <>
                   {isRegistering ? <UserPlus className="w-5 h-5" /> : <LogInIcon className="w-5 h-5" />}
-                  <span>{isRegistering ? "Cadastrar e Entrar" : "Entrar no Sistema"}</span>
+                  <span>{isRegistering ? "Cadastrar Conta da Loja" : "Entrar no Sistema"}</span>
                 </>
               )}
             </button>
@@ -435,21 +467,6 @@ export default function Login({ onLoginSuccess }: LoginProps) {
             <span>Entrar com o Google</span>
           </button>
 
-          {/* Quick Access Button */}
-          <button
-            type="button"
-            onClick={handleQuickAdminLogin}
-            disabled={loading}
-            className="w-full mt-3 flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white font-medium py-2.5 px-4 rounded-xl shadow-sm transition-all text-xs cursor-pointer border border-slate-700"
-          >
-            <span>⚡ Acesso Rápido de Administrador</span>
-          </button>
-
-          {/* Iframe tip */}
-          <p className="text-[10px] text-slate-400 mt-4 text-center leading-normal">
-            💡 <strong>Dica:</strong> Se o login com o Google não abrir, clique em <strong>"Abrir em nova aba"</strong> no canto superior direito para permitir popups, ou use o formulário de <strong>E-mail/Senha</strong>.
-          </p>
-
           {/* Toggle Register/Login */}
           <div className="text-center mt-6">
             <button
@@ -465,16 +482,13 @@ export default function Login({ onLoginSuccess }: LoginProps) {
 
           {/* Info box explaining Administrator vs Employee module */}
           <div className="mt-6 pt-5 border-t border-slate-100 text-center">
-            <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">💡 Nível de Permissões Integrado</h4>
+            <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-2">💡 Contas Independentes & Liberação</h4>
             <div className="text-[11px] text-slate-500 space-y-2 leading-relaxed text-left bg-slate-50 p-3.5 rounded-xl border border-slate-150/50">
               <p>
-                <strong>💼 Administrador:</strong> Acesso total a gráficos de caixa, faturamento consolidado, controle de despesas e gerenciamento de funcionários.
+                <strong>🏪 Nova Loja (Administrador):</strong> Ao cadastrar sua conta, ela fica aguardando liberação do Administrador Principal após o pagamento. Quando ativada, você terá seu painel próprio e isolado.
               </p>
               <p>
-                <strong>🔧 Funcionário comum:</strong> Acesso para registrar Ordens de Serviço (Entrada/Saída/Garantias), andamento na bancada e agendamentos. Valores consolidados confidenciais permanecem protegidos e ocultos do caixa.
-              </p>
-              <p className="text-[10px] text-slate-400 italic mt-1 border-t border-slate-150/30 pt-1">
-                * Para testar, logue com sua conta e vá em <strong>ADMIN &rarr; Funcionários</strong> para criar contas de atendentes e técnicos, ou ajustar níveis de acesso de usuários já cadastrados.
+                <strong>🔧 Funcionários da sua Loja:</strong> Entre com sua conta ativa e vá em <strong>ADMIN &rarr; Funcionários</strong> para cadastrar apenas a sua equipe.
               </p>
             </div>
           </div>
