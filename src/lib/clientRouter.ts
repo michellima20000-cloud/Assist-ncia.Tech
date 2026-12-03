@@ -9,7 +9,8 @@ import {
   where, 
   limit 
 } from "firebase/firestore";
-import { db } from "./firebase";
+import { db, auth } from "./firebase";
+import { getAuthUser } from "./authSession";
 import firebaseConfig from "../../firebase-applet-config.json";
 import {
   getTodayBrazilDateStr,
@@ -109,15 +110,12 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       }
     }
 
-    // SUPER ADMIN CLIENT ROUTER HANDLERS
+    // SUPER ADMIN & AUTH CLIENT ROUTER HANDLERS
     const DEFAULT_COMPANY_ID = "comp-principal";
     const SUPER_ADMIN_EMAILS = new Set(["michel.lima20000@gmail.com"]);
     const LEGACY_MASTER_EMAILS = new Set([
       "michel.lima20000@gmail.com",
-      "admin@minhaassistencia.com",
-      "concertos.ltec@gmail.com",
-      "conserto.itec@gmail.com",
-      "likaos.tomas@gmail.com"
+      "admin@minhaassistencia.com"
     ]);
 
     function isSuperAdminEmail(email?: string | null): boolean {
@@ -145,15 +143,120 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       return DEFAULT_COMPANY_ID;
     }
 
-    function sanitizeUser(u: any): any {
+    function getConfigDocId(baseKey: string, companyId: string): string {
+      return companyId === DEFAULT_COMPANY_ID ? baseKey : `${baseKey}__${companyId}`;
+    }
+
+    function sanitizeUser(
+      u: any,
+      extra?: { expiresAt?: string | null; expiresDate?: string | null; daysRemaining?: number | null }
+    ): any {
       if (!u) return u;
       const { password: _p, passwordHash: _ph, ...clean } = u;
       const emailLower = String(u.email || "").trim().toLowerCase();
+      const expiresAtVal = extra?.expiresAt !== undefined ? extra.expiresAt : (u.expiresAt ?? null);
+      const expiresDateVal =
+        extra?.expiresDate !== undefined
+          ? extra.expiresDate
+          : (u.expiresDate || extractCalendarDateStr(expiresAtVal));
+      const daysRemVal =
+        extra?.daysRemaining !== undefined
+          ? extra.daysRemaining
+          : (expiresDateVal ? getDaysRemainingFromExpiration(expiresAtVal, expiresDateVal).daysRemaining : null);
+
       return {
         ...clean,
         companyId: resolveUserCompanyId(u),
-        isSuperAdmin: isSuperAdminEmail(emailLower)
+        isSuperAdmin: isSuperAdminEmail(emailLower),
+        ...(extra?.expiresAt !== undefined ? { expiresAt: expiresAtVal } : {}),
+        ...(expiresDateVal ? { expiresDate: expiresDateVal } : {}),
+        ...(daysRemVal !== null && daysRemVal !== undefined ? { daysRemaining: daysRemVal } : {})
       };
+    }
+
+    function evaluateUserAccess(
+      userData: any,
+      companyData?: any,
+      ownerAdminData?: any
+    ): {
+      allowed: boolean;
+      pendingApproval?: boolean;
+      expired?: boolean;
+      message?: string;
+      expiresAt?: string | null;
+      expiresDate?: string | null;
+      daysRemaining?: number | null;
+    } {
+      const emailLower = String(userData?.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower) || LEGACY_MASTER_EMAILS.has(emailLower)) {
+        return { allowed: true, expiresAt: null, expiresDate: null, daysRemaining: null };
+      }
+
+      const uStatus = String(userData?.status || "").toLowerCase();
+      const cStatus = String(companyData?.status || "").toLowerCase();
+      const oStatus = String(ownerAdminData?.status || "").toLowerCase();
+
+      if (
+        uStatus === "inactive" ||
+        uStatus === "inativo" ||
+        uStatus === "bloqueado" ||
+        cStatus === "bloqueado" ||
+        cStatus === "suspended" ||
+        oStatus === "bloqueado" ||
+        oStatus === "inactive" ||
+        oStatus === "inativo"
+      ) {
+        return {
+          allowed: false,
+          message: "Sua conta está desativada ou bloqueada pelo Administrador Principal."
+        };
+      }
+
+      if (uStatus === "pendente" || cStatus === "pendente" || oStatus === "pendente") {
+        return {
+          allowed: false,
+          pendingApproval: true,
+          message: "Conta registrada! Aguardando liberação e ativação pelo Administrador Principal após pagamento."
+        };
+      }
+
+      const effectiveExpiresAt = userData?.expiresAt || companyData?.expiresAt || ownerAdminData?.expiresAt || null;
+      const effectiveExpiresDate =
+        userData?.expiresDate ||
+        companyData?.expiresDate ||
+        ownerAdminData?.expiresDate ||
+        extractCalendarDateStr(effectiveExpiresAt);
+
+      if (effectiveExpiresDate || effectiveExpiresAt) {
+        const { daysRemaining, isExpired, expiresDateStr } = getDaysRemainingFromExpiration(
+          effectiveExpiresAt,
+          effectiveExpiresDate
+        );
+        if (isExpired) {
+          return {
+            allowed: false,
+            expired: true,
+            expiresAt: effectiveExpiresAt,
+            expiresDate: expiresDateStr,
+            daysRemaining,
+            message: "Seu tempo de acesso expirou! Realize o pagamento e solicite a renovação ao Administrador Principal."
+          };
+        }
+        return {
+          allowed: true,
+          expiresAt: effectiveExpiresAt,
+          expiresDate: expiresDateStr,
+          daysRemaining
+        };
+      }
+
+      return { allowed: true, expiresAt: null, expiresDate: null, daysRemaining: null };
+    }
+
+    async function findUserByEmailClient(emailLower: string): Promise<any | null> {
+      const usersSnap = await getDocs(collection(db, "users"));
+      const list = getDocsData(usersSnap);
+      return list.find((u: any) => String(u.email || "").trim().toLowerCase() === emailLower) || null;
     }
 
     if (path === "/api/super-admin/billing-config" && method === "GET") {
@@ -202,7 +305,7 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
         instructions: String(body?.instructions ?? current.instructions ?? "").trim(),
         updatedAt: new Date().toISOString()
       };
-      await setDoc(doc(db, "config", "super_admin_billing"), updated);
+      await safeSetDoc(doc(db, "config", "super_admin_billing"), updated);
       return new Response(JSON.stringify({ success: true, config: updated, message: "Configuração de PIX salva com sucesso!" }), {
         status: 200,
         headers: { "Content-Type": "application/json" }
@@ -212,14 +315,14 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
     if (path === "/api/super-admin/accounts" && method === "GET") {
       const [usersSnap, companiesSnap, atendimentosSnap, clientesSnap] = await Promise.all([
         getDocs(collection(db, "users")),
-        getDocs(collection(db, "companies")),
-        getDocs(collection(db, "atendimentos")),
-        getDocs(collection(db, "clientes"))
+        getDocs(collection(db, "companies")).catch(() => null),
+        getDocs(collection(db, "atendimentos")).catch(() => null),
+        getDocs(collection(db, "clientes")).catch(() => null)
       ]);
       const allUsers = getDocsData(usersSnap);
-      const allCompanies = getDocsData(companiesSnap);
-      const allAtendimentos = getDocsData(atendimentosSnap);
-      const allClientes = getDocsData(clientesSnap);
+      const allCompanies = companiesSnap ? getDocsData(companiesSnap) : [];
+      const allAtendimentos = atendimentosSnap ? getDocsData(atendimentosSnap) : [];
+      const allClientes = clientesSnap ? getDocsData(clientesSnap) : [];
 
       const companyMap = new Map<string, any>();
       allCompanies.forEach(c => companyMap.set(c.id, c));
@@ -308,7 +411,7 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
           const monthlyAmountVal =
             owner.monthlyAmount ?? comp?.monthlyAmount ?? lastPayAmount ?? null;
 
-          const ownerEmployees = grp.admins.length <= 1
+          const ownerEmployees = uniqueAdmins.length <= 1
             ? grp.employees
             : grp.employees.filter(e =>
                 e.createdBy === owner.id ||
@@ -480,7 +583,7 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
         activatedAt: existingUser.activatedAt || nowIso,
         updatedAt: nowIso
       };
-      await setDoc(doc(db, "users", userId), userUpdates);
+      await safeSetDoc(doc(db, "users", userId), userUpdates);
 
       if (!isSharedPrincipal) {
         const storeName = existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`;
@@ -507,7 +610,7 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
           createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
           updatedAt: nowIso
         };
-        await setDoc(doc(db, "companies", companyId), companyUpdates);
+        await safeSetDoc(doc(db, "companies", companyId), companyUpdates);
       }
 
       return new Response(JSON.stringify({
@@ -546,12 +649,12 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       const nowIso = new Date().toISOString();
       const companyId = resolveUserCompanyId(existingUser);
 
-      await setDoc(doc(db, "users", userId), { ...existingUser, companyId, status: nextUserStatus, updatedAt: nowIso }, { merge: true });
+      await safeSetDoc(doc(db, "users", userId), { ...existingUser, companyId, status: nextUserStatus, updatedAt: nowIso }, { merge: true });
 
       if (companyId !== DEFAULT_COMPANY_ID) {
         const compSnap = await getDoc(doc(db, "companies", companyId));
         const existingCompany = compSnap.exists() ? compSnap.data() : null;
-        await setDoc(doc(db, "companies", companyId), {
+        await safeSetDoc(doc(db, "companies", companyId), {
           ...(existingCompany || {}),
           id: companyId,
           name: existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`,
@@ -926,9 +1029,187 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       });
     }
 
+    // Config Theme route (tenant-aware)
+    if (path === "/api/config/theme") {
+      const currentSessionUser = getAuthUser();
+      const companyId = currentSessionUser?.companyId || DEFAULT_COMPANY_ID;
+      const themeDocId = getConfigDocId("theme", companyId);
+      if (method === "GET") {
+        const snap = await getDoc(doc(db, "config", themeDocId));
+        if (snap.exists()) {
+          return new Response(JSON.stringify(convertFromFirestore(snap.data())), {
+            status: 200,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        return new Response(JSON.stringify({ mode: "light", primaryColor: "#1E88E5", headerColor: "#1E88E5" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (method === "POST" || method === "PUT") {
+        const updated = { ...body, companyId, updatedAt: new Date().toISOString() };
+        await safeSetDoc(doc(db, "config", themeDocId), updated, { merge: true });
+        return new Response(JSON.stringify(updated), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+    }
+
+    // Current Authenticated Session Info
+    if (path === "/api/auth/me" && method === "GET") {
+      const memUser = getAuthUser();
+      const fbUser = auth.currentUser;
+      const targetEmail = String(memUser?.email || fbUser?.email || "").trim().toLowerCase();
+      const targetId = memUser?.id || fbUser?.uid || "";
+
+      if (!targetEmail && !targetId) {
+        return new Response(JSON.stringify({ error: "Não autenticado" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      let dbUser: any = targetId ? getDocData(await getDoc(doc(db, "users", targetId))) : null;
+      if (!dbUser && targetEmail) {
+        dbUser = await findUserByEmailClient(targetEmail);
+      }
+
+      if (!dbUser) {
+        if (isSuperAdminEmail(targetEmail) || LEGACY_MASTER_EMAILS.has(targetEmail)) {
+          return new Response(JSON.stringify({
+            user: {
+              id: targetId || "u-admin-master",
+              name: memUser?.name || fbUser?.displayName || "Michel (Administrador)",
+              email: targetEmail,
+              role: "admin",
+              companyId: DEFAULT_COMPANY_ID,
+              isSuperAdmin: isSuperAdminEmail(targetEmail),
+              status: "ativo"
+            }
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ error: "Usuário não encontrado" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const companyId = resolveUserCompanyId(dbUser);
+      const compSnap = companyId !== DEFAULT_COMPANY_ID ? await getDoc(doc(db, "companies", companyId)) : null;
+      const companyDoc = compSnap?.exists() ? getDocData(compSnap) : null;
+      let ownerAdminDoc: any = null;
+      if (dbUser.role !== "admin") {
+        const allUsers = getDocsData(await getDocs(collection(db, "users")));
+        if (dbUser.createdBy) {
+          ownerAdminDoc = allUsers.find((u: any) => u.id === dbUser.createdBy && u.role === "admin") || null;
+        } else if (companyId !== DEFAULT_COMPANY_ID) {
+          ownerAdminDoc = allUsers.find((u: any) => resolveUserCompanyId(u) === companyId && u.role === "admin") || null;
+        }
+      }
+      const access = evaluateUserAccess(dbUser, companyDoc, ownerAdminDoc);
+      if (!access.allowed) {
+        return new Response(JSON.stringify({ error: access.message || "Acesso negado" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const emailLower = String(dbUser.email || targetEmail).trim().toLowerCase();
+      const effectiveRole = (dbUser.role === "admin" || LEGACY_MASTER_EMAILS.has(emailLower)) ? "admin" : "employee";
+      const safeUser = sanitizeUser({ ...dbUser, role: effectiveRole, companyId }, {
+        expiresAt: access.expiresAt ?? null,
+        expiresDate: access.expiresDate ?? null,
+        daysRemaining: access.daysRemaining ?? null
+      });
+      return new Response(JSON.stringify({ user: safeUser }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
+    // Register new store account
+    if (path === "/api/auth/register" && method === "POST") {
+      const { name, companyName, email, password, phone } = body || {};
+      const emailLower = String(email || "").trim().toLowerCase();
+      const cleanName = String(name || "").trim();
+      const cleanPassword = String(password || "");
+      const cleanPhone = String(phone || "").trim();
+
+      if (!emailLower || !emailLower.includes("@") || !emailLower.includes(".")) {
+        return new Response(JSON.stringify({ message: "Informe um e-mail válido." }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (cleanPassword.length < 6) {
+        return new Response(JSON.stringify({ message: "A senha deve ter pelo menos 6 caracteres." }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const existing = await findUserByEmailClient(emailLower);
+      if (existing || LEGACY_MASTER_EMAILS.has(emailLower)) {
+        return new Response(JSON.stringify({ message: "Este e-mail já está cadastrado. Faça login para acessar sua conta." }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const companyId = "comp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+      const userId = "u-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+      const displayName = cleanName || emailLower.split("@")[0];
+      const storeName = String(companyName || "").trim() || `Assistência de ${displayName}`;
+
+      await safeSetDoc(doc(db, "companies", companyId), {
+        id: companyId,
+        name: storeName,
+        ownerId: userId,
+        ownerName: displayName,
+        ownerEmail: emailLower,
+        phone: cleanPhone,
+        plan: "free",
+        status: "pendente",
+        expiresAt: null,
+        maxUsers: 10,
+        maxOrdersPerMonth: 1000,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      });
+
+      const newUserDoc = {
+        id: userId,
+        name: displayName,
+        email: emailLower,
+        phone: cleanPhone,
+        password: cleanPassword,
+        role: "admin",
+        status: "pendente",
+        expiresAt: null,
+        companyId,
+        companyName: storeName,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        createdBy: userId
+      };
+      await safeSetDoc(doc(db, "users", userId), newUserDoc);
+
+      return new Response(JSON.stringify({
+        pendingApproval: true,
+        user: sanitizeUser(newUserDoc),
+        message: "Conta cadastrada com sucesso! Aguardando liberação e ativação do acesso pelo Administrador Principal após pagamento."
+      }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
     // 2. Firebase Auth Login & Sync route
     if (path === "/api/auth/firebase-login" && method === "POST") {
-      const { email, name, uid } = body;
+      const { email, name, uid, companyName, phone } = body;
       if (!email) {
         return new Response(JSON.stringify({ message: "E-mail é obrigatório." }), {
           status: 400,
@@ -936,37 +1217,112 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
         });
       }
 
-      const emailLower = String(email).toLowerCase();
-      const docRef = doc(db, "users", uid);
-      const docSnap = await getDoc(docRef);
+      const emailLower = String(email).trim().toLowerCase();
+      let existingUser = await findUserByEmailClient(emailLower);
+      if (!existingUser && uid) {
+        const snap = await getDoc(doc(db, "users", String(uid)));
+        if (snap.exists()) existingUser = getDocData(snap);
+      }
 
       let userToReturn: any = null;
 
-      if (!docSnap.exists()) {
-        const usersSnap = await getDocs(query(collection(db, "users"), limit(1)));
-        const isFirstUser = usersSnap.empty;
-        const isAdminEmail = emailLower === "michel.lima20000@gmail.com" || emailLower === "admin@minhaassistencia.com";
-        const role = (isFirstUser || isAdminEmail) ? "admin" : "employee";
+      if (!existingUser) {
+        const nowIso = new Date().toISOString();
+        const isLegacyMaster = LEGACY_MASTER_EMAILS.has(emailLower);
+        const companyId = isLegacyMaster
+          ? DEFAULT_COMPANY_ID
+          : "comp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+        const docId = String(uid || ("u-" + Date.now()));
+        const displayName = String(name || "").trim() || emailLower.split("@")[0];
+        const storeName = String(companyName || "").trim() || `Assistência de ${displayName}`;
+        const initialStatus = isLegacyMaster ? "ativo" : "pendente";
 
-        userToReturn = {
-          id: uid,
-          name: name || emailLower.split("@")[0],
+        if (!isLegacyMaster) {
+          await safeSetDoc(doc(db, "companies", companyId), {
+            id: companyId,
+            name: storeName,
+            ownerId: docId,
+            ownerName: displayName,
+            ownerEmail: emailLower,
+            phone: String(phone || "").trim(),
+            plan: "free",
+            status: "pendente",
+            expiresAt: null,
+            maxUsers: 10,
+            maxOrdersPerMonth: 1000,
+            createdAt: nowIso,
+            updatedAt: nowIso
+          });
+        }
+
+        const newUser = {
+          id: docId,
+          name: displayName,
           email: emailLower,
-          role: role
+          phone: String(phone || "").trim(),
+          role: "admin",
+          status: initialStatus,
+          expiresAt: null,
+          companyId,
+          companyName: isLegacyMaster ? "Minha Assistência.Tech" : storeName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          createdBy: docId
         };
 
-        await setDoc(docRef, userToReturn);
+        await safeSetDoc(doc(db, "users", docId), newUser);
+        if (!isLegacyMaster) {
+          return new Response(JSON.stringify({
+            pendingApproval: true,
+            message: "Conta registrada com sucesso! Aguardando liberação e ativação pelo Administrador Principal após pagamento."
+          }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        userToReturn = sanitizeUser(newUser);
       } else {
-        const existingData = docSnap.data();
-        userToReturn = {
-          id: docSnap.id,
-          name: existingData.name || name || emailLower.split("@")[0],
+        const userCompanyId = resolveUserCompanyId(existingUser);
+        const compSnap = userCompanyId !== DEFAULT_COMPANY_ID ? await getDoc(doc(db, "companies", userCompanyId)) : null;
+        const companyDoc = compSnap?.exists() ? getDocData(compSnap) : null;
+        let ownerAdminDoc: any = null;
+        if (existingUser.role !== "admin") {
+          const allUsers = getDocsData(await getDocs(collection(db, "users")));
+          if (existingUser.createdBy) {
+            ownerAdminDoc = allUsers.find((u: any) => u.id === existingUser.createdBy && u.role === "admin") || null;
+          } else if (userCompanyId !== DEFAULT_COMPANY_ID) {
+            ownerAdminDoc = allUsers.find((u: any) => resolveUserCompanyId(u) === userCompanyId && u.role === "admin") || null;
+          }
+        }
+
+        const access = evaluateUserAccess(existingUser, companyDoc, ownerAdminDoc);
+        if (!access.allowed) {
+          return new Response(JSON.stringify({
+            pendingApproval: access.pendingApproval,
+            expired: access.expired,
+            message: access.message
+          }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+
+        const isLegacyMaster = LEGACY_MASTER_EMAILS.has(emailLower);
+        const effectiveRole = (existingUser.role === "admin" || isLegacyMaster) ? "admin" : "employee";
+        userToReturn = sanitizeUser({
+          ...existingUser,
+          name: existingUser.name || name || emailLower.split("@")[0],
           email: emailLower,
-          role: existingData.role || "employee"
-        };
+          role: effectiveRole,
+          companyId: userCompanyId
+        }, {
+          expiresAt: access.expiresAt ?? null,
+          expiresDate: access.expiresDate ?? null,
+          daysRemaining: access.daysRemaining ?? null
+        });
       }
 
-      return new Response(JSON.stringify({ user: userToReturn, token: "client-side-session-token" }), {
+      return new Response(JSON.stringify({ user: userToReturn, token: "client-side-session-token-" + userToReturn.id }), {
         status: 200,
         headers: { "Content-Type": "application/json" }
       });
@@ -981,9 +1337,8 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
                         allUsers.find(u => u.role === "admin");
 
       if (adminUser) {
-        const { password: _, ...userWithoutPassword } = adminUser;
         return new Response(JSON.stringify({
-          user: { ...userWithoutPassword, role: "admin", status: "active" },
+          user: sanitizeUser({ ...adminUser, role: "admin", status: "ativo" }),
           token: "client-admin-token-" + adminUser.id
         }), {
           status: 200,
@@ -997,7 +1352,9 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
           name: "Michel (Administrador)",
           email: "michel.lima20000@gmail.com",
           role: "admin",
-          status: "active"
+          companyId: DEFAULT_COMPANY_ID,
+          isSuperAdmin: true,
+          status: "ativo"
         },
         token: "client-admin-master-token"
       }), {
@@ -1010,35 +1367,52 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
     if (path === "/api/auth/login" && method === "POST") {
       const { email, password } = body;
       const emailLower = String(email || "").trim().toLowerCase();
-      const usersSnap = await getDocs(collection(db, "users"));
-      const allUsers = getDocsData(usersSnap);
-
-      const foundUser = allUsers.find(u => u.email?.toLowerCase() === emailLower);
+      const foundUser = await findUserByEmailClient(emailLower);
 
       if (foundUser) {
-        const isUserAdmin = foundUser.role === "admin" || emailLower === "michel.lima20000@gmail.com";
+        const isLegacyMaster = LEGACY_MASTER_EMAILS.has(emailLower);
+        const isUserAdmin = foundUser.role === "admin" || isLegacyMaster;
         const passwordMatches = foundUser.password === password ||
-          (isUserAdmin && (password === "admin" || password === "88122526Mi@#$"));
+          (isLegacyMaster && (password === "admin" || password === "88122526Mi@#$"));
 
         if (passwordMatches) {
-          if (foundUser.status === "inactive" || foundUser.status === "bloqueado") {
-            return new Response(JSON.stringify({ message: "Sua conta está desativada ou bloqueada pelo Administrador Geral." }), {
-              status: 403,
-              headers: { "Content-Type": "application/json" }
-            });
+          const effectiveCompanyId = resolveUserCompanyId(foundUser);
+          const compSnap = effectiveCompanyId !== DEFAULT_COMPANY_ID ? await getDoc(doc(db, "companies", effectiveCompanyId)) : null;
+          const companyDoc = compSnap?.exists() ? getDocData(compSnap) : null;
+          let ownerAdminDoc: any = null;
+          if (foundUser.role !== "admin") {
+            const allUsers = getDocsData(await getDocs(collection(db, "users")));
+            if (foundUser.createdBy) {
+              ownerAdminDoc = allUsers.find((u: any) => u.id === foundUser.createdBy && u.role === "admin") || null;
+            } else if (effectiveCompanyId !== DEFAULT_COMPANY_ID) {
+              ownerAdminDoc = allUsers.find((u: any) => resolveUserCompanyId(u) === effectiveCompanyId && u.role === "admin") || null;
+            }
           }
-          if (foundUser.status === "pendente") {
-            return new Response(JSON.stringify({ 
-              pendingApproval: true,
-              message: "Conta registrada! Aguardando ativação pelo Administrador Geral." 
+
+          const access = evaluateUserAccess(foundUser, companyDoc, ownerAdminDoc);
+          if (!access.allowed) {
+            return new Response(JSON.stringify({
+              pendingApproval: access.pendingApproval,
+              expired: access.expired,
+              message: access.message
             }), {
               status: 403,
               headers: { "Content-Type": "application/json" }
             });
           }
-          const { password: _, ...userWithoutPassword } = foundUser;
+
+          const safeUser = sanitizeUser({
+            ...foundUser,
+            role: isUserAdmin ? "admin" : (foundUser.role || "employee"),
+            companyId: effectiveCompanyId
+          }, {
+            expiresAt: access.expiresAt ?? null,
+            expiresDate: access.expiresDate ?? null,
+            daysRemaining: access.daysRemaining ?? null
+          });
+
           return new Response(JSON.stringify({
-            user: { ...userWithoutPassword, role: isUserAdmin ? "admin" : (foundUser.role || "employee") },
+            user: safeUser,
             token: "client-session-token-" + foundUser.id
           }), {
             status: 200,
@@ -1047,14 +1421,16 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
         }
       }
 
-      if ((emailLower === "admin@minhaassistencia.com" || emailLower === "michel.lima20000@gmail.com") && (password === "admin" || password === "88122526Mi@#$")) {
+      if (LEGACY_MASTER_EMAILS.has(emailLower) && (password === "admin" || password === "88122526Mi@#$")) {
         return new Response(JSON.stringify({
           user: {
             id: "u-admin-master",
             name: "Michel (Administrador)",
             email: emailLower,
             role: "admin",
-            status: "active"
+            companyId: DEFAULT_COMPANY_ID,
+            isSuperAdmin: isSuperAdminEmail(emailLower),
+            status: "ativo"
           },
           token: "client-session-token-master"
         }), {

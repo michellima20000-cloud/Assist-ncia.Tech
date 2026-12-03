@@ -81,9 +81,9 @@ const interceptFetch = function (input: RequestInfo | URL, init?: RequestInit) {
     }
     return fetchFn(input, finalInit)
       .then((res) => {
-        // If the server responded with 404 or text/html on an API route, try client fallback
-        const contentType = res.headers.get("content-type") || "";
-        if (res.status === 404 || contentType.includes("text/html")) {
+        // If the server responded with 404, 405, or non-JSON (e.g. Vercel SPA HTML fallback or static 404/405), try client fallback
+        const contentType = (res.headers.get("content-type") || "").toLowerCase();
+        if (res.status === 404 || res.status === 405 || !contentType.includes("application/json")) {
           return handleClientRoute(urlStr, finalInit).catch(() => res);
         }
         return res;
