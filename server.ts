@@ -29,7 +29,13 @@ const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), "database.json");
 const DEFAULT_COMPANY_ID = "comp-principal";
 const SUPER_ADMIN_EMAILS = new Set(["michel.lima20000@gmail.com"]);
-const LEGACY_MASTER_EMAILS = new Set(["michel.lima20000@gmail.com", "admin@minhaassistencia.com"]);
+const LEGACY_MASTER_EMAILS = new Set([
+  "michel.lima20000@gmail.com",
+  "admin@minhaassistencia.com",
+  "concertos.ltec@gmail.com",
+  "conserto.itec@gmail.com",
+  "likaos.tomas@gmail.com"
+]);
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
 
 // Define interface for local database types
@@ -3449,8 +3455,11 @@ async function startServer() {
           return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
         });
 
-        const owners = grp.admins.length > 0 ? grp.admins : (grp.employees[0] ? [grp.employees[0]] : []);
-        const adminIdSet = new Set(grp.admins.map(a => a.id));
+        const uniqueAdmins = Array.from(
+          new Map(grp.admins.map(a => [String(a.email || a.id).trim().toLowerCase(), a])).values()
+        );
+        const owners = uniqueAdmins.length > 0 ? uniqueAdmins : (grp.employees[0] ? [grp.employees[0]] : []);
+        const adminIdSet = new Set(uniqueAdmins.map(a => a.id));
 
         owners.forEach((owner, idx) => {
           const comp = cid !== DEFAULT_COMPANY_ID ? grp.company : null;

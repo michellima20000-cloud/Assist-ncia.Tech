@@ -11,6 +11,18 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase";
 import firebaseConfig from "../../firebase-applet-config.json";
+import {
+  getTodayBrazilDateStr,
+  extractCalendarDateStr,
+  addDaysToDateStr,
+  addMonthsSameDay,
+  dateStrToBrazilEndOfDayIso,
+  dateStrToNoonUtcIso,
+  diffCalendarDays,
+  getDaysRemainingFromExpiration,
+  formatDateStrBR,
+  parseCurrencyInput
+} from "./dateUtils";
 
 function convertFromFirestore(obj: any): any {
   if (obj === null || obj === undefined) return obj;
@@ -95,6 +107,479 @@ export async function handleClientRoute(url: string, init?: RequestInit): Promis
       } catch (e) {
         console.warn("Could not parse request body in client router:", e);
       }
+    }
+
+    // SUPER ADMIN CLIENT ROUTER HANDLERS
+    const DEFAULT_COMPANY_ID = "comp-principal";
+    const SUPER_ADMIN_EMAILS = new Set(["michel.lima20000@gmail.com"]);
+    const LEGACY_MASTER_EMAILS = new Set([
+      "michel.lima20000@gmail.com",
+      "admin@minhaassistencia.com",
+      "concertos.ltec@gmail.com",
+      "conserto.itec@gmail.com",
+      "likaos.tomas@gmail.com"
+    ]);
+
+    function isSuperAdminEmail(email?: string | null): boolean {
+      return SUPER_ADMIN_EMAILS.has(String(email || "").trim().toLowerCase());
+    }
+
+    function resolveEffectiveCompanyId(docData: any): string {
+      if (docData && typeof docData.companyId === "string" && docData.companyId.trim()) {
+        return docData.companyId.trim();
+      }
+      return DEFAULT_COMPANY_ID;
+    }
+
+    function resolveUserCompanyId(userData: any): string {
+      if (!userData) return DEFAULT_COMPANY_ID;
+      const emailLower = String(userData.email || "").trim().toLowerCase();
+      const explicitCompanyId = typeof userData.companyId === "string" ? userData.companyId.trim() : "";
+      if (explicitCompanyId) return explicitCompanyId;
+      if (isSuperAdminEmail(emailLower) || LEGACY_MASTER_EMAILS.has(emailLower) || userData.id === "u-1" || userData.id === "u-admin-master") {
+        return DEFAULT_COMPANY_ID;
+      }
+      if (userData.role === "admin" && userData.id) {
+        return `comp-legacy-${userData.id}`;
+      }
+      return DEFAULT_COMPANY_ID;
+    }
+
+    function sanitizeUser(u: any): any {
+      if (!u) return u;
+      const { password: _p, passwordHash: _ph, ...clean } = u;
+      const emailLower = String(u.email || "").trim().toLowerCase();
+      return {
+        ...clean,
+        companyId: resolveUserCompanyId(u),
+        isSuperAdmin: isSuperAdminEmail(emailLower)
+      };
+    }
+
+    if (path === "/api/super-admin/billing-config" && method === "GET") {
+      const configDoc = await getDoc(doc(db, "config", "super_admin_billing"));
+      let billingConfig = configDoc.exists() ? convertFromFirestore(configDoc.data()) : null;
+      if (!billingConfig) {
+        billingConfig = {
+          pixKey: "michel.lima20000@gmail.com",
+          pixKeyType: "email",
+          receiverName: "Michel Lima",
+          receiverCity: "SAO PAULO",
+          defaultMonthlyAmount: 59.90,
+          reminderDays: 5,
+          whatsapp: "11999999999",
+          instructions: "Realize o PIX e envie o comprovante para ativar sua conta por 30 dias.",
+          updatedAt: new Date().toISOString()
+        };
+      }
+      return new Response(JSON.stringify({ config: billingConfig }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
+    if (path === "/api/super-admin/billing-config" && method === "PUT") {
+      const configDoc = await getDoc(doc(db, "config", "super_admin_billing"));
+      const current = configDoc.exists() ? configDoc.data() : {
+        pixKey: "michel.lima20000@gmail.com",
+        pixKeyType: "email",
+        receiverName: "Michel Lima",
+        receiverCity: "SAO PAULO",
+        defaultMonthlyAmount: 59.90,
+        reminderDays: 5,
+        whatsapp: "",
+        instructions: ""
+      };
+      const parsedDefault = parseCurrencyInput(body?.defaultMonthlyAmount);
+      const updated = {
+        pixKey: String(body?.pixKey ?? current.pixKey).trim(),
+        pixKeyType: body?.pixKeyType || current.pixKeyType || "email",
+        receiverName: String(body?.receiverName ?? current.receiverName).trim() || "Michel Lima",
+        receiverCity: String(body?.receiverCity ?? current.receiverCity).trim() || "SAO PAULO",
+        defaultMonthlyAmount: parsedDefault !== null && parsedDefault > 0 ? parsedDefault : current.defaultMonthlyAmount,
+        reminderDays: Math.max(1, Math.min(30, Math.round(Number(body?.reminderDays ?? current.reminderDays) || 5))),
+        whatsapp: String(body?.whatsapp ?? current.whatsapp ?? "").trim(),
+        instructions: String(body?.instructions ?? current.instructions ?? "").trim(),
+        updatedAt: new Date().toISOString()
+      };
+      await setDoc(doc(db, "config", "super_admin_billing"), updated);
+      return new Response(JSON.stringify({ success: true, config: updated, message: "Configuração de PIX salva com sucesso!" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
+    if (path === "/api/super-admin/accounts" && method === "GET") {
+      const [usersSnap, companiesSnap, atendimentosSnap, clientesSnap] = await Promise.all([
+        getDocs(collection(db, "users")),
+        getDocs(collection(db, "companies")),
+        getDocs(collection(db, "atendimentos")),
+        getDocs(collection(db, "clientes"))
+      ]);
+      const allUsers = getDocsData(usersSnap);
+      const allCompanies = getDocsData(companiesSnap);
+      const allAtendimentos = getDocsData(atendimentosSnap);
+      const allClientes = getDocsData(clientesSnap);
+
+      const companyMap = new Map<string, any>();
+      allCompanies.forEach(c => companyMap.set(c.id, c));
+
+      const osCountMap = new Map<string, number>();
+      allAtendimentos.forEach(a => {
+        const cid = resolveEffectiveCompanyId(a);
+        osCountMap.set(cid, (osCountMap.get(cid) || 0) + 1);
+      });
+
+      const cliCountMap = new Map<string, number>();
+      allClientes.forEach(c => {
+        const cid = resolveEffectiveCompanyId(c);
+        cliCountMap.set(cid, (cliCountMap.get(cid) || 0) + 1);
+      });
+
+      const storeGroups = new Map<string, { admins: any[]; employees: any[]; company: any | null }>();
+      allUsers.forEach(u => {
+        const cid = resolveUserCompanyId(u);
+        if (!storeGroups.has(cid)) {
+          storeGroups.set(cid, { admins: [], employees: [], company: companyMap.get(cid) || null });
+        }
+        const grp = storeGroups.get(cid)!;
+        const cleanU = sanitizeUser(u);
+        if (u.role === "admin" || isSuperAdminEmail(u.email) || LEGACY_MASTER_EMAILS.has(String(u.email || "").toLowerCase())) {
+          grp.admins.push(cleanU);
+        } else {
+          grp.employees.push(cleanU);
+        }
+      });
+
+      const accounts: any[] = [];
+      storeGroups.forEach((grp, cid) => {
+        grp.admins.sort((a, b) => {
+          const aSup = isSuperAdminEmail(a.email) ? 1 : 0;
+          const bSup = isSuperAdminEmail(b.email) ? 1 : 0;
+          if (aSup !== bSup) return bSup - aSup;
+          return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+        });
+
+        const uniqueAdmins = Array.from(
+          new Map(grp.admins.map(a => [String(a.email || a.id).trim().toLowerCase(), a])).values()
+        );
+        const owners = uniqueAdmins.length > 0 ? uniqueAdmins : (grp.employees[0] ? [grp.employees[0]] : []);
+        const adminIdSet = new Set(uniqueAdmins.map(a => a.id));
+
+        owners.forEach((owner, idx) => {
+          const comp = cid !== DEFAULT_COMPANY_ID ? grp.company : null;
+          const masterComp = cid === DEFAULT_COMPANY_ID ? grp.company : null;
+          const emailLower = String(owner.email || "").trim().toLowerCase();
+          const isMasterStore = isSuperAdminEmail(emailLower);
+
+          const rawStatus = String(owner.status || comp?.status || "ativo").toLowerCase();
+          const normalizedStatus = isMasterStore
+            ? "ativo"
+            : (rawStatus === "bloqueado" || rawStatus === "inactive" || rawStatus === "inativo" || rawStatus === "suspended")
+              ? "bloqueado"
+              : rawStatus === "pendente"
+                ? "pendente"
+                : "ativo";
+
+          const expiresAt = isMasterStore ? null : (owner.expiresAt || comp?.expiresAt || null);
+          const rawExpiresDate = isMasterStore ? null : (owner.expiresDate || comp?.expiresDate || null);
+          const { daysRemaining, isExpired, expiresDateStr } = expiresAt || rawExpiresDate
+            ? getDaysRemainingFromExpiration(expiresAt, rawExpiresDate)
+            : { daysRemaining: null, isExpired: false, expiresDateStr: null };
+
+          const lastPayAmount = owner.lastPaymentAmount ?? comp?.lastPaymentAmount ?? null;
+          const historyList = Array.isArray(owner.paymentHistory)
+            ? owner.paymentHistory
+            : Array.isArray(comp?.paymentHistory)
+              ? comp.paymentHistory
+              : [];
+          const totalPaidVal =
+            owner.totalPaid ??
+            comp?.totalPaid ??
+            (historyList.length > 0
+              ? historyList.reduce((acc: number, item: any) => acc + (Number(item.amount) || 0), 0)
+              : (lastPayAmount !== null && lastPayAmount !== undefined ? Number(lastPayAmount) : 0));
+
+          const lastPayDateRaw = owner.lastPaymentDate || comp?.lastPaymentDate || null;
+          const lastPayDateStr =
+            owner.lastPaymentDateStr ||
+            comp?.lastPaymentDateStr ||
+            extractCalendarDateStr(lastPayDateRaw);
+          const monthlyAmountVal =
+            owner.monthlyAmount ?? comp?.monthlyAmount ?? lastPayAmount ?? null;
+
+          const ownerEmployees = grp.admins.length <= 1
+            ? grp.employees
+            : grp.employees.filter(e =>
+                e.createdBy === owner.id ||
+                (idx === 0 && (!e.createdBy || !adminIdSet.has(e.createdBy)))
+              );
+
+          accounts.push({
+            userId: owner.id,
+            companyId: cid,
+            companyName: isMasterStore
+              ? (masterComp?.name || owner.companyName || "Minha Assistência Principal")
+              : (owner.companyName || comp?.name || `Assistência de ${owner.name}`),
+            ownerName: owner.name || emailLower.split("@")[0],
+            ownerEmail: emailLower,
+            phone: owner.phone || comp?.phone || "",
+            isMasterStore,
+            status: normalizedStatus,
+            expiresAt,
+            expiresDate: expiresDateStr,
+            isExpired,
+            daysRemaining,
+            daysPaid: owner.daysPaid || comp?.daysPaid || null,
+            lastPaymentDate: lastPayDateRaw,
+            lastPaymentDateStr: lastPayDateStr,
+            lastPaymentAmount: lastPayAmount,
+            monthlyAmount: monthlyAmountVal !== null && monthlyAmountVal !== undefined ? Number(monthlyAmountVal) : null,
+            totalPaid: Math.round((Number(totalPaidVal) || 0) * 100) / 100,
+            paymentHistory: historyList,
+            paymentNotice: owner.paymentNotice || comp?.paymentNotice || null,
+            paymentNotes: owner.paymentNotes || comp?.paymentNotes || "",
+            activatedAt: owner.activatedAt || comp?.activatedAt || null,
+            createdAt: owner.createdAt || comp?.createdAt || null,
+            employees: ownerEmployees,
+            employeesCount: ownerEmployees.length,
+            ordersCount: osCountMap.get(cid) || 0,
+            clientsCount: cliCountMap.get(cid) || 0
+          });
+        });
+      });
+
+      accounts.sort((a, b) => {
+        if (a.isMasterStore && !b.isMasterStore) return -1;
+        if (!a.isMasterStore && b.isMasterStore) return 1;
+        if (a.status === "pendente" && b.status !== "pendente") return -1;
+        if (a.status !== "pendente" && b.status === "pendente") return 1;
+        return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+      });
+
+      return new Response(JSON.stringify({ accounts }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+
+    if (path.match(/^\/api\/super-admin\/accounts\/[^/]+\/activate$/) && method === "POST") {
+      const parts = path.split("/");
+      const userId = parts[4];
+      const userSnap = await getDoc(doc(db, "users", userId));
+      if (!userSnap.exists()) {
+        return new Response(JSON.stringify({ error: "Conta não encontrada." }), { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      const existingUser: any = { id: userSnap.id, ...(userSnap.data() as any) };
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower)) {
+        return new Response(JSON.stringify({ error: "A conta do Administrador Supremo já tem acesso vitalício permanente." }), { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+
+      const {
+        mode = "monthly",
+        months = 1,
+        days = 30,
+        expiresAt: customExpiresAt,
+        paymentDate,
+        paymentAmount,
+        monthlyAmount,
+        paymentNotes,
+        recordPayment = true
+      } = body || {};
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const todayBr = getTodayBrazilDateStr(now);
+      const companyId = resolveUserCompanyId(existingUser);
+      const isSharedPrincipal = companyId === DEFAULT_COMPANY_ID;
+      const compSnap = !isSharedPrincipal ? await getDoc(doc(db, "companies", companyId)) : null;
+      const existingCompany = compSnap?.exists() ? compSnap.data() : null;
+
+      const payDateStr = extractCalendarDateStr(paymentDate) || todayBr;
+      const paymentDateIso = dateStrToNoonUtcIso(payDateStr);
+
+      let nextExpiresDate: string | null = null;
+      let nextExpiresAt: string | null = null;
+      let daysPaidNum: number | null = null;
+
+      if (mode === "lifetime") {
+        nextExpiresDate = null;
+        nextExpiresAt = null;
+      } else if (mode === "date" && customExpiresAt) {
+        const targetDateStr = extractCalendarDateStr(String(customExpiresAt));
+        if (!targetDateStr) {
+          return new Response(JSON.stringify({ error: "Data de vencimento inválida." }), { status: 400, headers: { "Content-Type": "application/json" } });
+        }
+        nextExpiresDate = targetDateStr;
+        nextExpiresAt = dateStrToBrazilEndOfDayIso(targetDateStr);
+        daysPaidNum = Math.max(0, diffCalendarDays(payDateStr, targetDateStr));
+      } else if (mode === "monthly") {
+        const numMonths = Math.max(1, Math.min(60, Math.round(Number(months) || 1)));
+        nextExpiresDate = addMonthsSameDay(payDateStr, numMonths);
+        nextExpiresAt = dateStrToBrazilEndOfDayIso(nextExpiresDate);
+        daysPaidNum = Math.max(1, diffCalendarDays(payDateStr, nextExpiresDate));
+      } else {
+        const numDays = Math.max(1, Math.min(3650, Math.round(Number(days) || 30)));
+        daysPaidNum = numDays;
+        nextExpiresDate = addDaysToDateStr(payDateStr, numDays);
+        nextExpiresAt = dateStrToBrazilEndOfDayIso(nextExpiresDate);
+      }
+
+      const parsedAmount = parseCurrencyInput(paymentAmount);
+      const parsedMonthly = parseCurrencyInput(monthlyAmount);
+      const prevLastAmount = existingUser.lastPaymentAmount ?? existingCompany?.lastPaymentAmount ?? null;
+      const amountVal = parsedAmount !== null ? parsedAmount : prevLastAmount;
+      const nextMonthlyAmount =
+        parsedMonthly !== null && parsedMonthly > 0
+          ? parsedMonthly
+          : (existingUser.monthlyAmount ?? existingCompany?.monthlyAmount ?? (amountVal !== null && Number(amountVal) > 0 ? Number(amountVal) : null));
+
+      const existingHistory: any[] = Array.isArray(existingUser.paymentHistory)
+        ? [...existingUser.paymentHistory]
+        : Array.isArray(existingCompany?.paymentHistory)
+          ? [...existingCompany.paymentHistory]
+          : [];
+
+      const prevTotalPaid =
+        existingUser.totalPaid ??
+        existingCompany?.totalPaid ??
+        (prevLastAmount !== null && prevLastAmount !== undefined ? Number(prevLastAmount) : 0);
+
+      const notesVal = paymentNotes !== undefined ? String(paymentNotes).trim() : (existingUser.paymentNotes || existingCompany?.paymentNotes || "");
+
+      let nextTotalPaid = Number(prevTotalPaid) || 0;
+      if (parsedAmount !== null && parsedAmount > 0 && recordPayment !== false) {
+        existingHistory.unshift({
+          date: paymentDateIso,
+          dateStr: payDateStr,
+          amount: parsedAmount,
+          days: daysPaidNum,
+          expiresDate: nextExpiresDate,
+          notes: notesVal,
+          recordedBy: "SuperAdmin"
+        });
+        nextTotalPaid = Math.round((nextTotalPaid + parsedAmount) * 100) / 100;
+      }
+
+      const userUpdates = {
+        ...existingUser,
+        companyId,
+        status: "ativo",
+        expiresAt: nextExpiresAt,
+        expiresDate: nextExpiresDate,
+        daysPaid: daysPaidNum,
+        lastPaymentDate: paymentDateIso,
+        lastPaymentDateStr: payDateStr,
+        lastPaymentAmount: amountVal,
+        monthlyAmount: nextMonthlyAmount,
+        totalPaid: Math.round(nextTotalPaid * 100) / 100,
+        paymentHistory: existingHistory.slice(0, 50),
+        paymentNotice: null,
+        paymentNotes: notesVal,
+        activatedAt: existingUser.activatedAt || nowIso,
+        updatedAt: nowIso
+      };
+      await setDoc(doc(db, "users", userId), userUpdates);
+
+      if (!isSharedPrincipal) {
+        const storeName = existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`;
+        const companyUpdates = {
+          ...(existingCompany || {}),
+          id: companyId,
+          name: storeName,
+          ownerId: userId,
+          ownerName: existingUser.name || emailLower.split("@")[0],
+          ownerEmail: emailLower,
+          status: "active",
+          expiresAt: nextExpiresAt,
+          expiresDate: nextExpiresDate,
+          daysPaid: daysPaidNum,
+          lastPaymentDate: paymentDateIso,
+          lastPaymentDateStr: payDateStr,
+          lastPaymentAmount: amountVal,
+          monthlyAmount: nextMonthlyAmount,
+          totalPaid: Math.round(nextTotalPaid * 100) / 100,
+          paymentHistory: existingHistory.slice(0, 50),
+          paymentNotice: null,
+          paymentNotes: notesVal,
+          activatedAt: existingCompany?.activatedAt || nowIso,
+          createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+        await setDoc(doc(db, "companies", companyId), companyUpdates);
+      }
+
+      return new Response(JSON.stringify({
+        success: true,
+        expiresAt: nextExpiresAt,
+        expiresDate: nextExpiresDate,
+        lastPaymentDate: paymentDateIso,
+        lastPaymentDateStr: payDateStr,
+        lastPaymentAmount: amountVal,
+        monthlyAmount: nextMonthlyAmount,
+        totalPaid: Math.round(nextTotalPaid * 100) / 100,
+        daysPaid: daysPaidNum,
+        status: "ativo",
+        message: nextExpiresDate
+          ? `Conta ativada! PIX em ${formatDateStrBR(payDateStr)} • Próximo vencimento em ${formatDateStrBR(nextExpiresDate)}.`
+          : "Conta ativada com acesso vitalício (sem vencimento)!"
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+
+    if (path.match(/^\/api\/super-admin\/accounts\/[^/]+\/status$/) && method === "POST") {
+      const parts = path.split("/");
+      const userId = parts[4];
+      const userSnap = await getDoc(doc(db, "users", userId));
+      if (!userSnap.exists()) {
+        return new Response(JSON.stringify({ error: "Conta não encontrada." }), { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      const existingUser: any = { id: userSnap.id, ...(userSnap.data() as any) };
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower)) {
+        return new Response(JSON.stringify({ error: "Não é permitido bloquear a conta do Administrador Supremo." }), { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+
+      const rawStatus = String(body?.status || "").toLowerCase();
+      const nextUserStatus = ["ativo", "pendente", "bloqueado"].includes(rawStatus) ? rawStatus : "bloqueado";
+      const nextCompStatus = nextUserStatus === "ativo" ? "active" : nextUserStatus;
+      const nowIso = new Date().toISOString();
+      const companyId = resolveUserCompanyId(existingUser);
+
+      await setDoc(doc(db, "users", userId), { ...existingUser, companyId, status: nextUserStatus, updatedAt: nowIso }, { merge: true });
+
+      if (companyId !== DEFAULT_COMPANY_ID) {
+        const compSnap = await getDoc(doc(db, "companies", companyId));
+        const existingCompany = compSnap.exists() ? compSnap.data() : null;
+        await setDoc(doc(db, "companies", companyId), {
+          ...(existingCompany || {}),
+          id: companyId,
+          name: existingCompany?.name || existingUser.companyName || `Assistência de ${existingUser.name || emailLower}`,
+          ownerId: userId,
+          ownerEmail: emailLower,
+          status: nextCompStatus,
+          createdAt: existingCompany?.createdAt || existingUser.createdAt || nowIso,
+          updatedAt: nowIso
+        }, { merge: true });
+      }
+
+      return new Response(JSON.stringify({ success: true, status: nextUserStatus, message: "Status atualizado com sucesso!" }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+
+    if (path.match(/^\/api\/super-admin\/accounts\/[^/]+$/) && method === "DELETE") {
+      const parts = path.split("/");
+      const userId = parts[4];
+      const userSnap = await getDoc(doc(db, "users", userId));
+      if (!userSnap.exists()) {
+        return new Response(JSON.stringify({ error: "Conta não encontrada." }), { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      const existingUser: any = { id: userSnap.id, ...(userSnap.data() as any) };
+      const emailLower = String(existingUser.email || "").trim().toLowerCase();
+      if (isSuperAdminEmail(emailLower) || userId === "u-1") {
+        return new Response(JSON.stringify({ error: "A conta do Administrador Supremo não pode ser removida." }), { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+      await deleteDoc(doc(db, "users", userId));
+      return new Response(JSON.stringify({ success: true, message: "Conta removida com sucesso." }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
 
     // 1. Firebase Config route
