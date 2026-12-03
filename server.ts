@@ -3866,6 +3866,20 @@ async function startServer() {
 
   // --- Vite Dev Middleware / Static Assets ---
   if (process.env.NODE_ENV !== "production") {
+    app.use((req, res, next) => {
+      if (req.path === "/dev-sw.js" || req.path === "/sw.js" || req.path === "/registerSW.js") {
+        const origSetHeader = res.setHeader.bind(res);
+        res.setHeader = ((name: string, value: any) => {
+          if (name.toLowerCase() === "content-type" && typeof value === "string" && value.includes("text/html")) {
+            return origSetHeader(name, "application/javascript; charset=utf-8");
+          }
+          return origSetHeader(name, value);
+        }) as any;
+        origSetHeader("Content-Type", "application/javascript; charset=utf-8");
+        origSetHeader("Service-Worker-Allowed", "/");
+      }
+      next();
+    });
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
       appType: "spa"
@@ -3873,7 +3887,16 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith(".webmanifest")) {
+          res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+        } else if (filePath.endsWith("sw.js")) {
+          res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+          res.setHeader("Service-Worker-Allowed", "/");
+        }
+      }
+    }));
     app.get("*", (req, res) => {
       res.sendFile(path.join(distPath, "index.html"));
     });

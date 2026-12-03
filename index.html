@@ -1,14 +1,34 @@
 <!doctype html>
-<html lang="en">
+<html lang="pt-BR">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#1e293b" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="AssistTech" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
+    <link rel="shortcut icon" href="/favicon.ico" />
     <title>Minha Assistência.Tech</title>
     <meta name="description" content="Sistema completo de gestão para assistência técnica de celulares e eletrônicos" />
     <meta property="og:title" content="Minha Assistência.Tech" />
     <meta property="og:description" content="Sistema completo de gestão para assistência técnica de celulares e eletrônicos" />
     <script>
       (function() {
+        // Capture beforeinstallprompt as early as possible before React mounts
+        window.__deferredPWAInstallPrompt = null;
+        window.addEventListener('beforeinstallprompt', function(e) {
+          e.preventDefault();
+          window.__deferredPWAInstallPrompt = e;
+          window.dispatchEvent(new CustomEvent('pwa-prompt-available'));
+        });
+        window.addEventListener('appinstalled', function() {
+          window.__deferredPWAInstallPrompt = null;
+        });
+
         // Ensure window.fetch has a setter so third-party extensions do not crash with TypeError
         try {
           var desc = Object.getOwnPropertyDescriptor(window, 'fetch') || Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window), 'fetch');

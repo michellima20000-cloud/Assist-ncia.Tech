@@ -6,6 +6,7 @@ import {
 } from "firebase/auth";
 import { auth, googleProvider } from "../lib/firebase";
 import { User } from "../types";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 interface LoginProps {
   onLoginSuccess: (user: User, token: string) => void;
@@ -230,7 +231,10 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-slate-100 overflow-hidden">
         {/* Header */}
-        <div className="bg-[#1E88E5] p-8 text-white text-center">
+        <div className="bg-[#1E88E5] p-8 text-white text-center relative">
+          <div className="absolute top-3 right-3">
+            <PWAInstallButton />
+          </div>
           <div className="w-16 h-16 bg-white/10 rounded-2xl flex items-center justify-center mx-auto mb-4 backdrop-blur-sm">
             <LogIn className="w-8 h-8 text-white" />
           </div>

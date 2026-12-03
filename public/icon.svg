@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="55%" stop-color="#1e3a8a" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app tile background -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  <rect x="16" y="16" width="480" height="480" rx="100" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="4" />
+
+  <!-- Smartphone body -->
+  <rect x="144" y="84" width="224" height="344" rx="36" fill="#0b1220" stroke="#ffffff" stroke-width="18" />
+  <!-- Speaker notch -->
+  <rect x="218" y="108" width="76" height="12" rx="6" fill="#38bdf8" />
+  <!-- Home indicator -->
+  <rect x="216" y="394" width="80" height="10" rx="5" fill="#94a3b8" />
+
+  <!-- Screen glow -->
+  <rect x="168" y="136" width="176" height="240" rx="16" fill="#172554" />
+
+  <!-- Wrench / Tech repair emblem inside screen -->
+  <path
+    d="M286 186c-12-5-26-2-35 7-8 8-11 20-7 31l-46 46c-6 6-6 16 0 22 6 6 16 6 22 0l46-46c11 4 23 1 31-7 9-9 12-23 7-35l-19 19-16-4-4-16 21-17z"
+    fill="url(#accentGrad)"
+  />
+  <!-- Circuit accent dot & bars -->
+  <circle cx="298" cy="316" r="14" fill="#38bdf8" />
+  <rect x="192" y="308" width="76" height="16" rx="8" fill="#ffffff" fill-opacity="0.9" />
+  <rect x="192" y="162" width="52" height="12" rx="6" fill="#60a5fa" fill-opacity="0.7" />
+</svg>

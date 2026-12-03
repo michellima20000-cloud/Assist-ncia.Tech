@@ -1,9 +1,23 @@
 import React, { StrictMode, Component, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 import { handleClientRoute } from './lib/clientRouter.ts';
 import { getAuthToken } from './lib/authSession.ts';
+
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  try {
+    registerSW({
+      immediate: true,
+      onRegisterError(err) {
+        console.warn('PWA Service Worker registration warning:', err);
+      },
+    });
+  } catch (e) {
+    console.warn('PWA registerSW skipped:', e);
+  }
+}
 
 // Silence benign dev-only Vite HMR WebSocket connection errors and third-party extension errors
 if (typeof window !== 'undefined') {
