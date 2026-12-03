@@ -32,6 +32,7 @@ import FaturamentoDetalhadoModal from "./components/FaturamentoDetalhadoModal";
 import AparelhosStatusModal from "./components/AparelhosStatusModal";
 import StandalonePrintChecklist from "./components/StandalonePrintChecklist";
 import SuperAdminPanel from "./components/SuperAdminPanel";
+import { PWAInstallButton } from "./components/PWAInstallButton";
 
 type ActiveTab =
   | "dashboard"
@@ -462,7 +463,8 @@ TOTAL ESTIMADO: R$ ${Number(found.totalAmount || 0).toFixed(2)}`;
               </div>
             </div>
 
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
+              <PWAInstallButton />
               {isSuperAdmin && (
                 <button
                   onClick={() => setActiveTab("super_admin")}
