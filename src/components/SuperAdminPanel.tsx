@@ -187,12 +187,12 @@ export default function SuperAdminPanel({ onBack }: SuperAdminPanelProps) {
     setSelectedAccount(acc);
     const hasActiveFuture = acc.status === "ativo" && !acc.isExpired && (acc.expiresDate || acc.expiresAt);
     setTimeMode("days");
-    // Always default PIX payment date to TODAY (with 1-click button to reuse last PIX date if needed)
-    setPaymentDateInput(todayBr);
+    const basePayDate = acc.lastPaymentDateStr || todayBr;
+    setPaymentDateInput(basePayDate);
     const defaultDays = acc.daysPaid && acc.daysPaid > 0 ? String(acc.daysPaid) : "30";
     setDaysInput(defaultDays);
     const existingExpDateStr = extractCalendarDateStr(acc.expiresDate || acc.expiresAt);
-    setCustomDateInput(existingExpDateStr || addDaysToDateStr(todayBr, Number(defaultDays) || 30));
+    setCustomDateInput(existingExpDateStr || addDaysToDateStr(basePayDate, Number(defaultDays) || 30));
     setMonthlyPlanCalcInput("");
     setPaymentAmountInput(
       !hasActiveFuture && acc.lastPaymentAmount !== null && acc.lastPaymentAmount !== undefined

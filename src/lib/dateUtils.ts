@@ -45,6 +45,22 @@ export function extractCalendarDateStr(input?: string | null): string | null {
   return formatPartsBrazilYMD(parsed);
 }
 
+export function addMonthsSameDay(dateStr: string, months: number): string {
+  const clean = extractCalendarDateStr(dateStr) || getTodayBrazilDateStr();
+  const [y, m, d] = clean.split("-").map(Number);
+  const targetTotalMonths = (y * 12) + (m - 1) + Math.trunc(months);
+  const targetYear = Math.floor(targetTotalMonths / 12);
+  const targetMonthIndex = targetTotalMonths % 12;
+  // Get last day of target month to handle edge cases like Jan 31 -> Feb 28
+  const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, targetMonthIndex + 1, 0)).getUTCDate();
+  const targetDay = Math.min(d, lastDayOfTargetMonth);
+  const dt = new Date(Date.UTC(targetYear, targetMonthIndex, targetDay));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
 export function addDaysToDateStr(dateStr: string, days: number): string {
   const clean = extractCalendarDateStr(dateStr) || getTodayBrazilDateStr();
   const [y, m, d] = clean.split("-").map(Number);
